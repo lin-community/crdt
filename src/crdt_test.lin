@@ -16,8 +16,19 @@ fun LcgNext(state: U64) -> U64 {
 	state * 6364136223846793005u64 + 1442695040888963407u64
 }
 
+fun CloneBytesVec(src: List[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(src.Len())
+	var i: I64 = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
 @Test
 fun TestVectorClockAndLwwRegister(t: ^testing.Test) {
+	t.Equal(VERSION, "0.1.1")
 	var a = VectorClock.New()
 	var b = VectorClock.New()
 	t.Assert(a.Eq(b))
@@ -52,6 +63,279 @@ fun TestVectorClockAndLwwRegister(t: ^testing.Test) {
 	_ = r2.ApplyDelta(d1)
 	t.Equal(r1.Value(), "beta")
 	t.Equal(r2.Value(), "beta")
+}
+
+@Test
+fun TestVectorClockSemilatticeLaws(t: ^testing.Test) {
+	var a = VectorClock.New()
+	a.Set(1u64, 3u64)
+	a.Set(3u64, 1u64)
+
+	var b = VectorClock.New()
+	b.Set(2u64, 5u64)
+	b.Set(3u64, 2u64)
+
+	var c = VectorClock.New()
+	c.Set(1u64, 1u64)
+	c.Set(2u64, 4u64)
+	c.Set(4u64, 7u64)
+
+	// Commutativity: merge(a, b) == merge(b, a)
+	var ab = a.Clone()
+	ab.Merge(b)
+	var ba = b.Clone()
+	ba.Merge(a)
+	t.Assert(ab.Eq(ba), "VectorClock.Merge must be commutative")
+
+	// Associativity: merge(merge(a, b), c) == merge(a, merge(b, c))
+	var ab_c = ab.Clone()
+	ab_c.Merge(c)
+	var bc = b.Clone()
+	bc.Merge(c)
+	var a_bc = a.Clone()
+	a_bc.Merge(bc)
+	t.Assert(ab_c.Eq(a_bc), "VectorClock.Merge must be associative")
+
+	// Idempotency: merge(a, a) == a
+	var aa = a.Clone()
+	aa.Merge(a)
+	t.Assert(aa.Eq(a), "VectorClock.Merge must be idempotent")
+
+	// Setting zero omits entry cleanly
+	var z = a.Clone()
+	z.Set(3u64, 0u64)
+	t.Equal(z.Get(3u64), 0u64)
+	t.Equal(z.Len(), 1)
+	t.Assert(z.HappensBefore(a))
+}
+
+@Test
+fun TestLwwRegisterAlgebraicLaws(t: ^testing.Test) {
+	var a = LwwRegister.New(1u64, "")
+	var b = LwwRegister.New(2u64, "")
+	var c = LwwRegister.New(3u64, "")
+	let da = a.Set("v1")
+	let db = b.Set("v2")
+	_ = c.Set("c1")
+	let dc = c.Set("c2")
+
+	// Commutativity & associativity via all merge orders
+	var m1 = a.CloneValue()
+	_ = m1.Merge(b)
+	_ = m1.Merge(c)
+
+	var m2 = c.CloneValue()
+	_ = m2.Merge(a)
+	_ = m2.Merge(b)
+
+	var m3 = b.CloneValue()
+	_ = m3.Merge(c)
+	_ = m3.Merge(a)
+
+	t.Equal(m1.Value(), "c2")
+	t.Equal(m2.Value(), "c2")
+	t.Equal(m3.Value(), "c2")
+	t.Equal(m1.Timestamp(), 2u64)
+	t.Equal(m1.WriterPeerId(), 3u64)
+
+	// Idempotency & stale delta rejection
+	t.Assert(!m1.ApplyDelta(dc), "re-applying winning delta is idempotent no-op")
+	t.Assert(!m1.ApplyDelta(da), "stale delta rejected")
+	t.Assert(!m1.ApplyDelta(db), "stale delta rejected")
+	t.Equal(m1.Value(), "c2")
+}
+
+fun LwwRegisterClone(r: LwwRegister) -> LwwRegister {
+	var out = LwwRegister.New(99u64, "")
+	_ = out.Merge(r)
+	out
+}
+
+def LwwRegister {
+	fun CloneValue(self) -> LwwRegister {
+		LwwRegisterClone(self)
+	}
+}
+
+@Test
+fun TestLwwMapCommutativityAssociativityIdempotency(t: ^testing.Test) {
+	var m1 = LwwMap.New(1u64)
+	var m2 = LwwMap.New(2u64)
+	var m3 = LwwMap.New(3u64)
+
+	let d1a = m1.Set("shared", "from-1")
+	let d1b = m1.Set("only1", "a")
+	let d2a = m2.Set("shared", "from-2")
+	let d2b = m2.Delete("only1")
+	let d3a = m3.Delete("shared")
+	let d3b = m3.Set("only3", "z")
+
+	let deltas: List[LwwMapDelta] = [d1a, d1b, d2a, d2b, d3a, d3b]
+	// Apply in 3 distinct permutations + duplicate replay
+	let orders: List[List[I64]] = [
+		[0, 1, 2, 3, 4, 5], [5, 4, 3, 2, 1, 0], [2, 4, 0, 5, 1, 3], [4, 2, 1, 0, 3, 5],
+	]
+	var refProj = ""
+	var o: I64 = 0
+	for o < orders.Len() {
+		var rep = LwwMap.New((100 + o) as U64)
+		let ord = orders[o]
+		var i: I64 = 0
+		for i < ord.Len() {
+			_ = rep.ApplyDelta(deltas[ord[i]])
+			i += 1
+		}
+		// Duplicate replay (idempotency)
+		i = 0
+		for i < ord.Len() {
+			t.Equal(rep.ApplyDelta(deltas[ord[i]]), 0, "duplicate LwwMapDelta must be idempotent")
+			i += 1
+		}
+		if o == 0 {
+			refProj = rep.CanonicalProjection()
+		} else {
+			t.Equal(rep.CanonicalProjection(), refProj)
+		}
+		o += 1
+	}
+
+	// Merge associativity: (m1 ⊔ m2) ⊔ m3 == m1 ⊔ (m2 ⊔ m3)
+	var left = LwwMap.New(10u64)
+	_ = left.Merge(m1)
+	_ = left.Merge(m2)
+	_ = left.Merge(m3)
+
+	var right = LwwMap.New(11u64)
+	var m23 = LwwMap.New(12u64)
+	_ = m23.Merge(m2)
+	_ = m23.Merge(m3)
+	_ = right.Merge(m1)
+	_ = right.Merge(m23)
+
+	t.Equal(left.CanonicalProjection(), right.CanonicalProjection())
+	t.Equal(left.CanonicalProjection(), refProj)
+}
+
+@Test
+fun TestLwwMapTombstoneCompactionAndCodec(t: ^testing.Test) {
+	var m = LwwMap.New(1u64)
+	_ = m.Set("keep", "live")
+	_ = m.Set("old", "v1")
+	_ = m.Delete("old") // clock = 3
+	_ = m.Set("recent", "v2")
+	_ = m.Delete("recent") // clock = 5
+
+	t.Equal(m.Len(), 1)
+	t.Equal(m.TotalEntries(), 3)
+	t.Assert(m.Contains("keep"))
+	t.Assert(!m.Contains("old"))
+
+	// Full delta codec round-trip preserves tombstones
+	let fullWire = EncodeLwwMapDelta(m.ExportDelta())
+	let decDelta = MustOk(t, DecodeLwwMapDelta(fullWire))
+	var m2 = LwwMap.New(2u64)
+	_ = m2.ApplyDelta(decDelta)
+	t.Equal(m2.CanonicalProjection(), m.CanonicalProjection())
+	t.Equal(m2.TotalEntries(), 3)
+
+	// Compact only tombstones with ts <= 3
+	let reclaimed = m.CompactTombstones(3u64)
+	t.Equal(reclaimed, 1)
+	t.Equal(m.TotalEntries(), 2)
+	t.Equal(m.Len(), 1)
+	t.Equal(m.Get("keep") ?? "", "live")
+}
+
+@Test
+fun TestOrSetAddWinsAndAlgebraicLaws(t: ^testing.Test) {
+	// Classic Add-Wins: peer 1 adds "x", peer 2 observes & removes "x" while peer 1 concurrently re-adds "x".
+	var p1 = OrSet.New(1u64)
+	var p2 = OrSet.New(2u64)
+	let initAdd = p1.Add("x")
+	_ = p2.ApplyDelta(initAdd)
+
+	let rem = p2.Remove("x")
+	let concAdd = p1.Add("x")
+
+	// Apply in both orders: x MUST remain present (Add-Wins)!
+	_ = p1.ApplyDelta(rem)
+	_ = p2.ApplyDelta(concAdd)
+	t.Assert(p1.Contains("x"), "p1 must keep x under Add-Wins")
+	t.Assert(p2.Contains("x"), "p2 must keep x under Add-Wins")
+	t.Equal(p1.CanonicalProjection(), p2.CanonicalProjection())
+
+	// 3-replica commutativity, associativity, idempotency across permutations
+	var s1 = OrSet.New(1u64)
+	var s2 = OrSet.New(2u64)
+	var s3 = OrSet.New(3u64)
+	let d1 = s1.Add("alpha")
+	_ = s2.ApplyDelta(d1)
+	let d2 = s2.Remove("alpha")
+	let d3 = s3.Add("alpha")
+	let d4 = s3.Add("beta")
+
+	let ds: List[OrSetDelta] = [d1, d2, d3, d4]
+	let perms: List[List[I64]] = [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2], [2, 0, 3, 1]]
+	var refProj = ""
+	var k: I64 = 0
+	for k < perms.Len() {
+		var r = OrSet.New((50 + k) as U64)
+		let p = perms[k]
+		var i: I64 = 0
+		for i < p.Len() {
+			_ = r.ApplyDelta(ds[p[i]])
+			i += 1
+		}
+		// Idempotent replay
+		i = 0
+		for i < p.Len() {
+			t.Equal(r.ApplyDelta(ds[p[i]]), 0, "duplicate OrSetDelta must be idempotent")
+			i += 1
+		}
+		if k == 0 {
+			refProj = r.CanonicalProjection()
+		} else {
+			t.Equal(r.CanonicalProjection(), refProj)
+		}
+		k += 1
+	}
+
+	// Tombstone compaction
+	t.Assert(p1.TombstoneCount() >= 1)
+	let compacted = p1.CompactTombstones(p1.Clock())
+	t.Assert(compacted >= 1)
+	t.Equal(p1.TombstoneCount(), 0)
+	t.Assert(p1.Contains("x"))
+}
+
+@Test
+fun TestOrSetCodecRoundTripAndTruncationGuards(t: ^testing.Test) {
+	var s = OrSet.New(1u64)
+	_ = s.Add("apple")
+	_ = s.Add("🍌香蕉")
+	_ = s.Remove("apple")
+	let wire = EncodeOrSetDelta(s.ExportDelta())
+	let dec = MustOk(t, DecodeOrSetDelta(wire))
+	var s2 = OrSet.New(2u64)
+	_ = s2.ApplyDelta(dec)
+	t.Equal(s2.CanonicalProjection(), s.CanonicalProjection())
+	t.Equal(s2.TombstoneCount(), 1)
+
+	// Every strict prefix fails cleanly
+	var cut: I64 = 0
+	for cut < wire.Len() {
+		let pref: List[U8] = []
+		var i: I64 = 0
+		for i < cut {
+			pref.Push(wire[i])
+			i += 1
+		}
+		match DecodeOrSetDelta(pref) {
+			.Ok(_) => t.Fail("truncated OrSetDelta unexpectedly succeeded at " + cut.ToString())
+			.Err(_) => {}
+		}
+		cut += 1
+	}
 }
 
 @Test
@@ -99,6 +383,174 @@ fun TestTextDocRopeIntegrationUtf8AndCompaction(t: ^testing.Test) {
 }
 
 @Test
+fun TestTextDocCommutativityAssociativityIdempotency(t: ^testing.Test) {
+	var p1 = MustOk(t, TextDoc.New(1u64))
+	var p2 = MustOk(t, TextDoc.New(2u64))
+	var p3 = MustOk(t, TextDoc.New(3u64))
+
+	// All 3 peers concurrently insert at root offset 0
+	let d1 = MustOk(t, p1.Insert(0, "AAA"))
+	let d2 = MustOk(t, p2.Insert(0, "BBB"))
+	let d3 = MustOk(t, p3.Insert(0, "CCC"))
+
+	let ds: List[TextDelta] = [d1, d2, d3]
+	let perms: List[List[I64]] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]
+	var refText = ""
+	var refHash = 0u64
+	var pi: I64 = 0
+	for pi < perms.Len() {
+		var rep = MustOk(t, TextDoc.New((10 + pi) as U64))
+		let perm = perms[pi]
+		var i: I64 = 0
+		for i < perm.Len() {
+			MustOk(t, rep.ApplyDelta(ds[perm[i]]))
+			i += 1
+		}
+		// Idempotent duplicate replay
+		i = 0
+		for i < perm.Len() {
+			MustOk(t, rep.ApplyDelta(ds[perm[i]]))
+			i += 1
+		}
+		t.Equal(rep.PendingCount(), 0)
+		if pi == 0 {
+			refText = rep.Text()
+			refHash = rep.ContentHash64()
+		} else {
+			t.Equal(rep.Text(), refText)
+			t.Equal(rep.ContentHash64(), refHash)
+		}
+		pi += 1
+	}
+}
+
+@Test
+fun TestTextDocDeleteBeforeInsertAndCausalChain(t: ^testing.Test) {
+	var src = MustOk(t, TextDoc.New(1u64))
+	let dIns = MustOk(t, src.Insert(0, "abcd"))
+	let dDel = MustOk(t, src.Delete(1, 3)) // deletes 'b' and 'c'
+
+	// Receiver gets Delete ops BEFORE Insert ops (plus duplicate deletes), then Insert ops in reverse order
+	var dst = MustOk(t, TextDoc.New(2u64))
+	MustOk(t, dst.ApplyDelta(dDel))
+	MustOk(t, dst.ApplyDelta(dDel)) // duplicate pending delete
+	t.Equal(dst.PendingCount(), 2)
+	t.Equal(dst.Text(), "")
+
+	var i = dIns.ops.Len() - 1
+	for i >= 0 {
+		MustOk(t, dst.ApplyOp(dIns.ops[i]))
+		i -= 1
+	}
+	t.Equal(dst.PendingCount(), 0)
+	t.Equal(dst.Text(), "ad")
+	t.Equal(dst.Text(), src.Text())
+	t.Equal(dst.TombstoneCount(), 2)
+}
+
+@Test
+fun TestTextDocBlockSplittingAndPostCompactionEditing(t: ^testing.Test) {
+	var p1 = MustOk(t, TextDoc.New(1u64))
+	var p2 = MustOk(t, TextDoc.New(2u64))
+
+	// Insert > 512 chars to trigger multiple BLOCK_SPLIT_LIMIT (256) splits
+	var i: I64 = 0
+	for i < 60 {
+		let d = MustOk(t, p1.Insert(p1.ByteLen(), "0123456789"))
+		MustOk(t, p2.ApplyDelta(d))
+		i += 1
+	}
+	t.Equal(p1.ByteLen(), 600)
+	t.Equal(p2.Text(), p1.Text())
+
+	// Delete middle 200 bytes across split blocks
+	let del = MustOk(t, p1.Delete(150, 350))
+	MustOk(t, p2.ApplyDelta(del))
+	t.Equal(p1.ByteLen(), 400)
+	t.Equal(p2.Text(), p1.Text())
+	t.Equal(p1.TombstoneCount(), 200)
+
+	// Compact tombstones and continue editing
+	let reclaimed = MustOk(t, p1.CompactTombstones(p1.Clock()))
+	t.Equal(reclaimed, 200)
+	t.Equal(p1.TombstoneCount(), 0)
+	let post = MustOk(t, p1.Insert(200, "MIDDLE"))
+	MustOk(t, p2.ApplyDelta(post))
+	t.Equal(p1.Text(), p2.Text())
+	t.Equal(MustOk(t, p1.SliceBytes(200, 206)), "MIDDLE")
+}
+
+@Test
+fun TestTextDocErrorAndSnapshotValidationGuards(t: ^testing.Test) {
+	// Zero peerId rejected
+	match TextDoc.New(0u64) {
+		.Ok(_) => t.Fail("expected InvalidPeerId")
+		.Err(e) => t.Assert(e.kind.Eq(.InvalidPeerId))
+	}
+
+	var doc = MustOk(t, TextDoc.New(1u64))
+	match doc.Insert(-1, "a") {
+		.Ok(_) => t.Fail("expected OutOfBounds on negative insert")
+		.Err(e) => t.Assert(e.kind.Eq(.OutOfBounds))
+	}
+	match doc.Insert(5, "a") {
+		.Ok(_) => t.Fail("expected OutOfBounds past EOF")
+		.Err(e) => t.Assert(e.kind.Eq(.OutOfBounds))
+	}
+	match doc.Delete(0, 1) {
+		.Ok(_) => t.Fail("expected OutOfBounds on empty delete")
+		.Err(e) => t.Assert(e.kind.Eq(.OutOfBounds))
+	}
+	match doc.ApplyOp(TextOp.Insert{ id: ItemId.Root(); originLeft: ItemId.Root(); text: "x" }) {
+		.Ok(_) => t.Fail("expected InvalidPeerId for root op id")
+		.Err(e) => t.Assert(e.kind.Eq(.InvalidPeerId))
+	}
+
+	// Corrupted snapshot: zero ItemId rejected
+	let badZeroSnap = TextSnapshot{
+		clock: 1u64
+		vectorClock: VectorClock.New()
+		nodes: [
+			TextSnapshotNode{
+				id: ItemId.Root()
+				originLeft: ItemId.Root()
+				text: "x"
+				deleted: false
+			},
+		]
+	}
+	match TextDoc.FromSnapshot(2u64, badZeroSnap) {
+		.Ok(_) => t.Fail("expected InvalidFormat for zero ItemId in snapshot")
+		.Err(e) => t.Assert(e.kind.Eq(.InvalidFormat))
+	}
+
+	// Corrupted snapshot: duplicate ItemId rejected
+	let dupId = ItemId.New(1u64, 1u64)
+	let badDupSnap = TextSnapshot{
+		clock: 1u64
+		vectorClock: VectorClock.New()
+		nodes: [
+			TextSnapshotNode{
+				id: dupId
+				originLeft: ItemId.Root()
+				text: "a"
+				deleted: false
+			},
+			TextSnapshotNode{
+				id: dupId
+				originLeft: dupId
+				text: "b"
+				deleted: false
+			},
+		]
+	}
+	match TextDoc.FromSnapshot(2u64, badDupSnap) {
+		.Ok(_) => t.Fail("expected InvalidFormat for duplicate ItemId in snapshot")
+		.Err(e) => t.Assert(e.kind.Eq(.InvalidFormat))
+	}
+}
+
+@Test
 fun TestBinaryCodecTruncationAndCorruptionGuards(t: ^testing.Test) {
 	var doc = MustOk(t, TextDoc.New(1u64))
 	let td = MustOk(t, doc.Insert(0, "hello世界"))
@@ -123,23 +575,108 @@ fun TestBinaryCodecTruncationAndCorruptionGuards(t: ^testing.Test) {
 	}
 
 	// Trailing garbage byte MUST fail with TrailingBytes
-	let withTrail: List[U8] = []
-	var j: I64 = 0
-	for j < encTd.Len() {
-		withTrail.Push(encTd[j])
-		j += 1
-	}
+	let withTrail = CloneBytesVec(encTd)
 	withTrail.Push(0xFFu8)
 	match DecodeTextDelta(withTrail) {
 		.Ok(_) => t.Fail("expected TrailingBytes error")
 		.Err(e) => t.Assert(e.kind.Eq(.TrailingBytes))
 	}
 
-	// Bad magic MUST fail with InvalidFormat
+	// Bad magic / bad version / wrong tag / unknown op tag
 	let badMagic: List[U8] = [b'X', b'R', b'D', b'T', 1u8, 1u8, 0u8]
 	match DecodeTextDelta(badMagic) {
 		.Ok(_) => t.Fail("expected InvalidFormat error")
 		.Err(e) => t.Assert(e.kind.Eq(.InvalidFormat))
+	}
+	let badVer: List[U8] = [b'C', b'R', b'D', b'T', 9u8, 1u8, 0u8]
+	match DecodeTextDelta(badVer) {
+		.Ok(_) => t.Fail("expected InvalidFormat for bad version")
+		.Err(e) => t.Assert(e.kind.Eq(.InvalidFormat))
+	}
+	let wrongTag: List[U8] = [b'C', b'R', b'D', b'T', 1u8, 5u8, 0u8]
+	match DecodeTextDelta(wrongTag) {
+		.Ok(_) => t.Fail("expected InvalidFormat for tag mismatch")
+		.Err(e) => t.Assert(e.kind.Eq(.InvalidFormat))
+	}
+	let badOp: List[U8] = [b'C', b'R', b'D', b'T', 1u8, 1u8, 1u8, 99u8]
+	match DecodeTextDelta(badOp) {
+		.Ok(_) => t.Fail("expected InvalidFormat for unknown op tag")
+		.Err(e) => t.Assert(e.kind.Eq(.InvalidFormat))
+	}
+
+	// LimitExceeded guard (varint encoding > MAX_DECODE_ITEMS = 1_048_576: 0x80 0x80 0x80 0x01 = 2_097_152)
+	let hugeCount: List[U8] = [b'C', b'R', b'D', b'T', 1u8, 1u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8]
+	match DecodeTextDelta(hugeCount) {
+		.Ok(_) => t.Fail("expected LimitExceeded for huge count")
+		.Err(e) => t.Assert(e.kind.Eq(.LimitExceeded))
+	}
+
+	// Invalid UTF-8 inside TextDelta insert payload rejected
+	let badUtf8: List[U8] = [
+		b'C', b'R', b'D', b'T', 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 2u8, 0xFFu8, 0xFEu8,
+	]
+	// header
+	// 1 op
+	// OP_TEXT_INSERT
+	// id=(1,1), origin=(0,0)
+	// invalid UTF-8
+	match DecodeTextDelta(badUtf8) {
+		.Ok(_) => t.Fail("expected InvalidUtf8")
+		.Err(e) => t.Assert(e.kind.Eq(.InvalidUtf8))
+	}
+
+	// Snapshot & VectorClock truncation checks
+	let snapWire = EncodeTextSnapshot(doc.CreateSnapshot())
+	match DecodeTextSnapshot(snapWire[0..snapWire.Len() - 1].ToList()) {
+		.Ok(_) => t.Fail("expected UnexpectedEof on truncated snapshot")
+		.Err(_) => {}
+	}
+	let vcWire = EncodeVectorClock(doc.VectorClock())
+	let vcTrail = CloneBytesVec(vcWire)
+	vcTrail.Push(0u8)
+	match DecodeVectorClock(vcTrail) {
+		.Ok(_) => t.Fail("expected TrailingBytes on VectorClock")
+		.Err(e) => t.Assert(e.kind.Eq(.TrailingBytes))
+	}
+}
+
+@Test
+fun TestMemoryMeshPartitionHealAndTraitDispatch(t: ^testing.Test) {
+	let peers: List[U64] = [1u64, 2u64, 3u64]
+	var mesh = MemoryMeshTransport.New(peers, 42u64)
+	mesh.Partition(1u64, 3u64)
+	t.Assert(mesh.IsPartitioned(1u64, 3u64))
+	t.Assert(mesh.IsPartitioned(3u64, 1u64))
+	t.Assert(!mesh.IsPartitioned(1u64, 2u64))
+
+	// Exercise CrdtTransport trait methods via localPeer
+	mesh.SetLocalPeer(1u64)
+	t.Equal(mesh.PeerId(), 1u64)
+	MustOk(t, mesh.Broadcast([1u8, 2u8, 3u8]))
+	t.Equal(mesh.InFlightCount(), 2)
+
+	// Only 1->2 delivers; 1->3 stays held by partition
+	let delivered = mesh.DeliverShuffled(10)
+	t.Equal(delivered, 1)
+	t.Equal(mesh.InFlightCount(), 1)
+
+	mesh.SetLocalPeer(2u64)
+	let inbox2 = MustOk(t, mesh.PollInbox())
+	t.Equal(inbox2.Len(), 1)
+
+	mesh.SetLocalPeer(3u64)
+	t.Equal(MustOk(t, mesh.PollInbox()).Len(), 0)
+
+	// Heal (1,3) and flush -> peer 3 receives held message
+	mesh.Heal(1u64, 3u64)
+	t.Assert(!mesh.IsPartitioned(1u64, 3u64))
+	t.Equal(mesh.HealAndFlushAll(), 1)
+	t.Equal(MustOk(t, mesh.PollInbox()).Len(), 1)
+
+	// Unknown peer error
+	match mesh.SendTo(999u64, [0u8]) {
+		.Ok(_) => t.Fail("expected TransportFailure for unknown peer")
+		.Err(e) => t.Assert(e.kind.Eq(.TransportFailure))
 	}
 }
 
@@ -368,5 +905,110 @@ fun TestSec10kConcurrentRandomizedSimulation5Peers(t: ^testing.Test) {
 		t.Equal(maps[p].CanonicalProjection(), refMap)
 		t.Equal(sets[p].CanonicalProjection(), refSet)
 		p += 1
+	}
+}
+
+struct WorkerBundle {
+	textWire: List[U8]
+	mapWire: List[U8]
+	setWire: List[U8]
+}
+
+fun ReplicaAuthorWorker(peerId: U64) -> WorkerBundle {
+	var doc = match TextDoc.New(peerId) {
+		.Ok(d) => d
+		.Err(_) => panic "peerId non-zero"
+	}
+	var mp = LwwMap.New(peerId)
+	var st = OrSet.New(peerId)
+	let allTextOps: List[TextOp] = []
+	var i: I64 = 0
+	for i < 20 {
+		let ins = match doc.Insert(doc.ByteLen(), "p" + peerId.ToString() + "-" + i.ToString() + ";") {
+			.Ok(d) => d
+			.Err(_) => panic "insert failed"
+		}
+		var k: I64 = 0
+		for k < ins.ops.Len() {
+			allTextOps.Push(ins.ops[k])
+			k += 1
+		}
+		_ = mp.Set("k" + (i % 5).ToString(), "v-" + peerId.ToString() + "-" + i.ToString())
+		_ = st.Add("el-" + (i % 6).ToString())
+		if i % 4 == 3 {
+			_ = st.Remove("el-" + ((i - 1) % 6).ToString())
+		}
+		i += 1
+	}
+	WorkerBundle{
+		textWire: EncodeTextDelta(TextDelta{ ops: allTextOps })
+		mapWire: EncodeLwwMapDelta(mp.ExportDelta())
+		setWire: EncodeOrSetDelta(st.ExportDelta())
+	}
+}
+
+fun ReplicaMergeWorker(peerId: U64, bundles: List[WorkerBundle], reverseOrder: Bool) -> String {
+	var doc = match TextDoc.New(peerId) {
+		.Ok(d) => d
+		.Err(_) => panic "peerId non-zero"
+	}
+	var mp = LwwMap.New(peerId)
+	var st = OrSet.New(peerId)
+	var step: I64 = 0
+	let n = bundles.Len()
+	for step < n {
+		let idx = if reverseOrder { n - 1 - step } else { step }
+		let b = bundles[idx]
+		let td = match DecodeTextDelta(b.textWire) {
+			.Ok(v) => v
+			.Err(_) => panic "bad text delta"
+		}
+		match doc.ApplyDelta(td) {
+			.Ok(_) => {}
+			.Err(_) => panic "apply text delta failed"
+		}
+		let md = match DecodeLwwMapDelta(b.mapWire) {
+			.Ok(v) => v
+			.Err(_) => panic "bad map delta"
+		}
+		_ = mp.ApplyDelta(md)
+		let sd = match DecodeOrSetDelta(b.setWire) {
+			.Ok(v) => v
+			.Err(_) => panic "bad set delta"
+		}
+		_ = st.ApplyDelta(sd)
+		step += 1
+	}
+	doc.Text() + "|" + mp.CanonicalProjection() + "|" + st.CanonicalProjection()
+}
+
+@Test
+fun TestConcurrentReplicaRaceStress(t: ^testing.Test) {
+	let authorTasks: List[Task[WorkerBundle]] = []
+	var w: I64 = 0
+	for w < 6 {
+		authorTasks.Push(spawn ReplicaAuthorWorker((w + 1) as U64))
+		w += 1
+	}
+	let bundles: List[WorkerBundle] = []
+	w = 0
+	for w < authorTasks.Len() {
+		bundles.Push(authorTasks[w].Join())
+		w += 1
+	}
+
+	// Merge concurrently in forward & reverse orders across 4 coroutines under --race
+	let mergeTasks: List[Task[String]] = []
+	w = 0
+	for w < 4 {
+		mergeTasks.Push(spawn ReplicaMergeWorker((100 + w) as U64, bundles, w % 2 == 1))
+		w += 1
+	}
+	let refState = mergeTasks[0].Join()
+	t.Assert(refState.Len() > 0)
+	w = 1
+	for w < mergeTasks.Len() {
+		t.Equal(mergeTasks[w].Join(), refState, "concurrent replica merge convergence " + w.ToString())
+		w += 1
 	}
 }

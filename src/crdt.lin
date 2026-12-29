@@ -1,0 +1,6 @@
+//! Pure-Lin Conflict-Free Replicated Data Types (CRDT):
+//! `TextDoc` (RGA/YATA backed by `text-rope`), `LwwRegister`, `LwwMap`, `OrSet`,
+//! `VectorClock`, binary delta/snapshot codecs, and `CrdtTransport` / `MemoryMeshTransport`.
+
+/// Package version synchronized with `lin.toml`.
+pub const VERSION: String = "0.1.1"

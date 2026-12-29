@@ -136,6 +136,12 @@ def TextDoc {
 		var i: I64 = 0
 		for i < snap.nodes.Len() {
 			let sn = snap.nodes[i]
+			if sn.id.clock == 0u64 || sn.id.peerId == 0u64 {
+				return .Err(CrdtError.New(.InvalidFormat, "crdt: snapshot contains zero ItemId"))
+			}
+			if doc.idIndex.Contains(sn.id) {
+				return .Err(CrdtError.New(.InvalidFormat, "crdt: snapshot contains duplicate ItemId"))
+			}
 			let raw = bytes.FromStringBytes(sn.text)
 			if !bytes.IsValidUtf8(raw) {
 				return .Err(CrdtError.New(.InvalidUtf8, "crdt: snapshot contains invalid UTF-8"))

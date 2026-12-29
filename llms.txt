@@ -1,0 +1,12 @@
+# lin-community/crdt
+
+Pure-Lin Conflict-Free Replicated Data Types library (`v0.1.1`, `Lin >= 0.22.0-rc.1`).
+
+## Key Public API (`import crdt`)
+- `VERSION: String` (`"0.1.1"`)
+- `ItemId`, `ItemIdIndex`, `VectorClock` (`New`, `Increment`, `Merge`, `Eq`, `HappensBefore`, `Concurrent`)
+- `LwwRegister`, `LwwRegisterDelta`, `LwwMap`, `LwwMapEntry`, `LwwMapDelta` (`Set`, `Delete`, `ApplyDelta`, `Merge`, `CompactTombstones`, `CanonicalProjection`)
+- `OrSet`, `OrSetTagEntry`, `OrSetDelta` (Add-Wins semantics: `Add`, `Remove`, `ApplyDelta`, `Merge`, `CompactTombstones`, `CanonicalProjection`)
+- `TextDoc`, `TextOp`, `TextDelta`, `TextSnapshot` (RGA/YATA backed by `text-rope`: `New`, `FromSnapshot`, `Insert`, `Delete`, `ApplyDelta`, `ApplyOp`, `CreateSnapshot`, `CompactTombstones`)
+- Binary Codecs: `EncodeTextDelta`/`DecodeTextDelta`, `EncodeTextSnapshot`/`DecodeTextSnapshot`, `EncodeLwwMapDelta`/`DecodeLwwMapDelta`, `EncodeOrSetDelta`/`DecodeOrSetDelta`, `EncodeVectorClock`/`DecodeVectorClock`
+- Transport: `CrdtTransport` trait, `TransportMessage`, `MemoryMeshTransport` (`Partition`, `Heal`, `HealAll`, `DeliverShuffled`, `HealAndFlushAll`)
