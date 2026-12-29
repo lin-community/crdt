@@ -1,0 +1,91 @@
+//! Typed error definitions for `crdt`.
+
+/// Error categories produced by CRDT document operations, binary codecs, and transports.
+pub enum CrdtErrorKind {
+	InvalidPeerId
+	InvalidUtf8
+	OutOfBounds
+	InvalidFormat
+	UnexpectedEof
+	TrailingBytes
+	LimitExceeded
+	RopeFailure
+	TransportFailure
+}
+
+def CrdtErrorKind {
+	/// Structural equality for `CrdtErrorKind`.
+	pub fun Eq(self, other: CrdtErrorKind) -> Bool {
+		match self {
+			.InvalidPeerId => match other {
+				.InvalidPeerId => true
+				_ => false
+			}
+			.InvalidUtf8 => match other {
+				.InvalidUtf8 => true
+				_ => false
+			}
+			.OutOfBounds => match other {
+				.OutOfBounds => true
+				_ => false
+			}
+			.InvalidFormat => match other {
+				.InvalidFormat => true
+				_ => false
+			}
+			.UnexpectedEof => match other {
+				.UnexpectedEof => true
+				_ => false
+			}
+			.TrailingBytes => match other {
+				.TrailingBytes => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.RopeFailure => match other {
+				.RopeFailure => true
+				_ => false
+			}
+			.TransportFailure => match other {
+				.TransportFailure => true
+				_ => false
+			}
+		}
+	}
+
+	/// Human-readable error kind name.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidPeerId => "InvalidPeerId"
+			.InvalidUtf8 => "InvalidUtf8"
+			.OutOfBounds => "OutOfBounds"
+			.InvalidFormat => "InvalidFormat"
+			.UnexpectedEof => "UnexpectedEof"
+			.TrailingBytes => "TrailingBytes"
+			.LimitExceeded => "LimitExceeded"
+			.RopeFailure => "RopeFailure"
+			.TransportFailure => "TransportFailure"
+		}
+	}
+}
+
+/// Structured error returned by fallible `crdt` operations.
+pub struct CrdtError {
+	pub kind: CrdtErrorKind
+	pub message: String
+}
+
+def CrdtError {
+	/// Constructs a new `CrdtError`.
+	pub fun New(kind: CrdtErrorKind, message: String) -> CrdtError {
+		CrdtError{ kind: kind; message: message }
+	}
+
+	/// Formats this error as `"<Kind>: <message>"`.
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}

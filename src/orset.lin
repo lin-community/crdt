@@ -1,0 +1,261 @@
+//! Observed-Remove Set (`OrSet`) with Add-Wins concurrent semantics, delta sync, and tombstone compaction.
+
+/// A tagged element addition in an `OrSet`.
+pub struct OrSetTagEntry {
+	pub value: String
+	pub tag: ItemId
+}
+
+/// Delta payload for `OrSet` containing newly added tags and observed removed tags.
+pub struct OrSetDelta {
+	pub added: List[OrSetTagEntry]
+	pub removed: List[ItemId]
+}
+
+def OrSetDelta {
+	/// Constructs an empty `OrSetDelta`.
+	pub fun Empty() -> OrSetDelta {
+		OrSetDelta{ added: []; removed: [] }
+	}
+}
+
+/// Observed-Remove Set (Add-Wins CRDT Set).
+/// Concurrent `Add(x)` and `Remove(x)` always converge to `x ∈ Set`.
+pub struct OrSet {
+	peerId: U64
+	clock: U64
+	active: List[OrSetTagEntry]
+	activeIdx: ItemIdIndex
+	tombstones: List[ItemId]
+	tombIdx: ItemIdIndex
+}
+
+def OrSet {
+	/// Creates an empty `OrSet` owned by `peerId`.
+	pub fun New(peerId: U64) -> OrSet {
+		OrSet{
+			peerId: peerId
+			clock: 0u64
+			active: []
+			activeIdx: ItemIdIndex.WithCapacity(32)
+			tombstones: []
+			tombIdx: ItemIdIndex.WithCapacity(32)
+		}
+	}
+
+	/// Local Lamport clock value.
+	pub fun Clock(self) -> U64 {
+		self.clock
+	}
+
+	/// Adds `value` with a fresh unique tag `(clock, peerId)` and returns a delta.
+	pub fun Add(var self, value: String) -> OrSetDelta {
+		self.clock += 1u64
+		let tag = ItemId.New(self.clock, self.peerId)
+		let entry = OrSetTagEntry{ value: value; tag: tag }
+		self.AddTagInternal(entry)
+		OrSetDelta{ added: [entry]; removed: [] }
+	}
+
+	/// Removes all currently observed tags for `value` and returns a delta containing those tags.
+	pub fun Remove(var self, value: String) -> OrSetDelta {
+		let removedTags: List[ItemId] = []
+		let kept: List[OrSetTagEntry] = []
+		var i: I64 = 0
+		for i < self.active.Len() {
+			let e = self.active[i]
+			if e.value == value {
+				removedTags.Push(e.tag)
+				self.RecordTombstone(e.tag)
+			} else {
+				kept.Push(e)
+			}
+			i += 1
+		}
+		if removedTags.Len() > 0 {
+			self.active = kept
+			self.RebuildActiveIndex()
+		}
+		OrSetDelta{ added: []; removed: removedTags }
+	}
+
+	/// Applies a remote `OrSetDelta` commutatively, associatively, and idempotently.
+	pub fun ApplyDelta(var self, delta: OrSetDelta) -> I64 {
+		var changed: I64 = 0
+		// 1. Apply all tombstones first.
+		var removedAny = false
+		var i: I64 = 0
+		for i < delta.removed.Len() {
+			let tag = delta.removed[i]
+			if tag.clock > self.clock {
+				self.clock = tag.clock
+			}
+			if !self.tombIdx.Contains(tag) {
+				self.RecordTombstone(tag)
+				changed += 1
+				if self.activeIdx.Contains(tag) {
+					removedAny = true
+				}
+			}
+			i += 1
+		}
+		if removedAny {
+			let kept: List[OrSetTagEntry] = []
+			var k: I64 = 0
+			for k < self.active.Len() {
+				let e = self.active[k]
+				if !self.tombIdx.Contains(e.tag) {
+					kept.Push(e)
+				}
+				k += 1
+			}
+			self.active = kept
+			self.RebuildActiveIndex()
+		}
+		// 2. Apply additions whose tags have not been tombstoned.
+		i = 0
+		for i < delta.added.Len() {
+			let e = delta.added[i]
+			if e.tag.clock > self.clock {
+				self.clock = e.tag.clock
+			}
+			if !self.tombIdx.Contains(e.tag) && !self.activeIdx.Contains(e.tag) {
+				self.AddTagInternal(e)
+				changed += 1
+			}
+			i += 1
+		}
+		changed
+	}
+
+	/// Merges another `OrSet` replica into `self`.
+	pub fun Merge(var self, other: OrSet) -> I64 {
+		self.ApplyDelta(other.ExportDelta())
+	}
+
+	/// Exports full replica state (active tags + tombstones) as an `OrSetDelta`.
+	pub fun ExportDelta(self) -> OrSetDelta {
+		let addOut: List[OrSetTagEntry] = []
+		var i: I64 = 0
+		for i < self.active.Len() {
+			addOut.Push(self.active[i])
+			i += 1
+		}
+		let remOut: List[ItemId] = []
+		i = 0
+		for i < self.tombstones.Len() {
+			remOut.Push(self.tombstones[i])
+			i += 1
+		}
+		OrSetDelta{ added: addOut; removed: remOut }
+	}
+
+	/// Returns `true` if `value` has at least one live (non-tombstoned) tag.
+	pub fun Contains(self, value: String) -> Bool {
+		var i: I64 = 0
+		for i < self.active.Len() {
+			if self.active[i].value == value {
+				return true
+			}
+			i += 1
+		}
+		false
+	}
+
+	/// Returns all distinct live elements in deterministic sorted order.
+	pub fun Elements(self) -> List[String] {
+		let seen: Map[String, Bool] = [:]
+		let out: List[String] = []
+		var i: I64 = 0
+		for i < self.active.Len() {
+			let v = self.active[i].value
+			if seen.Get(v).IsNone() {
+				seen.Set(v, true)
+				out.Push(v)
+			}
+			i += 1
+		}
+		SortStrings(out)
+		out
+	}
+
+	/// Returns the number of distinct live elements.
+	pub fun Len(self) -> I64 {
+		self.Elements().Len()
+	}
+
+	/// Returns the number of stored tombstones.
+	pub fun TombstoneCount(self) -> I64 {
+		self.tombstones.Len()
+	}
+
+	/// Compacts tombstones whose `clock <= maxStableClock`, returning how many were reclaimed.
+	pub fun CompactTombstones(var self, maxStableClock: U64) -> I64 {
+		let kept: List[ItemId] = []
+		var removed: I64 = 0
+		var i: I64 = 0
+		for i < self.tombstones.Len() {
+			let t = self.tombstones[i]
+			if t.clock <= maxStableClock {
+				removed += 1
+			} else {
+				kept.Push(t)
+			}
+			i += 1
+		}
+		self.tombstones = kept
+		var idx = ItemIdIndex.WithCapacity(if kept.Len() < 16 { 16 } else { kept.Len() })
+		i = 0
+		for i < kept.Len() {
+			idx.Put(kept[i], i)
+			i += 1
+		}
+		self.tombIdx = idx
+		removed
+	}
+
+	/// Deterministic canonical string projection (sorted elements joined by `\n`).
+	pub fun CanonicalProjection(self) -> String {
+		let els = self.Elements()
+		let sb = StringBuilder.New()
+		var i: I64 = 0
+		for i < els.Len() {
+			sb.Append(els[i])
+			sb.AppendByte(b'\n')
+			i += 1
+		}
+		sb.Build()
+	}
+
+	fun AddTagInternal(var self, entry: OrSetTagEntry) {
+		if self.tombIdx.Contains(entry.tag) || self.activeIdx.Contains(entry.tag) {
+			return
+		}
+		let pos = self.active.Len()
+		self.active.Push(entry)
+		self.activeIdx.Put(entry.tag, pos)
+	}
+
+	fun RecordTombstone(var self, tag: ItemId) {
+		if self.tombIdx.Contains(tag) {
+			return
+		}
+		let pos = self.tombstones.Len()
+		self.tombstones.Push(tag)
+		self.tombIdx.Put(tag, pos)
+	}
+
+	fun RebuildActiveIndex(var self) {
+		var idx = ItemIdIndex.WithCapacity(if self.active.Len() < 16 {
+			16
+		} else {
+			self.active.Len()
+		})
+		var i: I64 = 0
+		for i < self.active.Len() {
+			idx.Put(self.active[i].tag, i)
+			i += 1
+		}
+		self.activeIdx = idx
+	}
+}

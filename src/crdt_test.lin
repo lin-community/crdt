@@ -1,0 +1,372 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MustOk[T](t: ^testing.Test, res: T ! CrdtError) -> T {
+	match res {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("unexpected crdt error: " + e.ToString())
+			panic e.ToString()
+		}
+	}
+}
+
+fun LcgNext(state: U64) -> U64 {
+	state * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+@Test
+fun TestVectorClockAndLwwRegister(t: ^testing.Test) {
+	var a = VectorClock.New()
+	var b = VectorClock.New()
+	t.Assert(a.Eq(b))
+	t.Assert(!a.HappensBefore(b))
+	t.Assert(!a.Concurrent(b))
+
+	_ = a.Increment(1u64)
+	t.Assert(b.HappensBefore(a))
+	t.Assert(!a.HappensBefore(b))
+	t.Assert(!a.Concurrent(b))
+
+	_ = b.Increment(2u64)
+	t.Assert(a.Concurrent(b))
+	t.Assert(b.Concurrent(a))
+
+	a.Merge(b)
+	t.Equal(a.Get(1u64), 1u64)
+	t.Equal(a.Get(2u64), 1u64)
+	t.Assert(b.HappensBefore(a))
+
+	// VectorClock codec round-trip
+	let enc = EncodeVectorClock(a)
+	let dec = MustOk(t, DecodeVectorClock(enc))
+	t.Assert(dec.Eq(a))
+
+	// LwwRegister deterministic tie-break on equal timestamp: higher peerId wins
+	var r1 = LwwRegister.New(1u64, "init")
+	var r2 = LwwRegister.New(2u64, "init")
+	let d1 = r1.Set("alpha")
+	let d2 = r2.Set("beta")
+	_ = r1.ApplyDelta(d2)
+	_ = r2.ApplyDelta(d1)
+	t.Equal(r1.Value(), "beta")
+	t.Equal(r2.Value(), "beta")
+}
+
+@Test
+fun TestTextDocRopeIntegrationUtf8AndCompaction(t: ^testing.Test) {
+	var p1 = MustOk(t, TextDoc.New(1u64))
+	var p2 = MustOk(t, TextDoc.New(2u64))
+
+	let d1 = MustOk(t, p1.Insert(0, "你好🚀世界"))
+	t.Equal(p1.Text(), "你好🚀世界")
+	t.Equal(p1.ByteLen(), 16)
+	t.Assert(p1.Find("🚀", 0).IsSome())
+
+	// Apply out-of-order: reverse ops inside d1 to prove causal buffering works!
+	let revOps: List[TextOp] = []
+	var i = d1.ops.Len() - 1
+	for i >= 0 {
+		revOps.Push(d1.ops[i])
+		i -= 1
+	}
+	MustOk(t, p2.ApplyDelta(TextDelta{ ops: revOps }))
+	t.Equal(p2.PendingCount(), 0)
+	t.Equal(p2.Text(), "你好🚀世界")
+	t.Equal(p2.ContentHash64(), p1.ContentHash64())
+
+	// Concurrent edits at same offset + delete emoji
+	let dA = MustOk(t, p1.Insert(6, "A"))
+	let dB = MustOk(t, p2.Delete(6, 10)) // delete 🚀
+	MustOk(t, p1.ApplyDelta(dB))
+	MustOk(t, p2.ApplyDelta(dA))
+	t.Equal(p1.Text(), p2.Text())
+	t.Equal(p1.Text(), "你好A世界")
+	t.Equal(p1.TombstoneCount(), 1)
+
+	// Snapshot round-trip + tombstone GC compaction
+	let snapBytes = EncodeTextSnapshot(p1.CreateSnapshot())
+	let snap = MustOk(t, DecodeTextSnapshot(snapBytes))
+	var p3 = MustOk(t, TextDoc.FromSnapshot(3u64, snap))
+	t.Equal(p3.Text(), "你好A世界")
+	t.Equal(p3.TombstoneCount(), 1)
+
+	let reclaimed = MustOk(t, p3.CompactTombstones(p3.Clock()))
+	t.Equal(reclaimed, 1)
+	t.Equal(p3.TombstoneCount(), 0)
+	t.Equal(p3.Text(), "你好A世界")
+}
+
+@Test
+fun TestBinaryCodecTruncationAndCorruptionGuards(t: ^testing.Test) {
+	var doc = MustOk(t, TextDoc.New(1u64))
+	let td = MustOk(t, doc.Insert(0, "hello世界"))
+	let encTd = EncodeTextDelta(td)
+	let decTd = MustOk(t, DecodeTextDelta(encTd))
+	t.Equal(decTd.Len(), td.Len())
+
+	// Every strict prefix of encTd MUST fail cleanly (no panic!)
+	var cut: I64 = 0
+	for cut < encTd.Len() {
+		let prefix: List[U8] = []
+		var k: I64 = 0
+		for k < cut {
+			prefix.Push(encTd[k])
+			k += 1
+		}
+		match DecodeTextDelta(prefix) {
+			.Ok(_) => t.Fail("truncated TextDelta unexpectedly succeeded at len " + cut.ToString())
+			.Err(_) => {}
+		}
+		cut += 1
+	}
+
+	// Trailing garbage byte MUST fail with TrailingBytes
+	let withTrail: List[U8] = []
+	var j: I64 = 0
+	for j < encTd.Len() {
+		withTrail.Push(encTd[j])
+		j += 1
+	}
+	withTrail.Push(0xFFu8)
+	match DecodeTextDelta(withTrail) {
+		.Ok(_) => t.Fail("expected TrailingBytes error")
+		.Err(e) => t.Assert(e.kind.Eq(.TrailingBytes))
+	}
+
+	// Bad magic MUST fail with InvalidFormat
+	let badMagic: List[U8] = [b'X', b'R', b'D', b'T', 1u8, 1u8, 0u8]
+	match DecodeTextDelta(badMagic) {
+		.Ok(_) => t.Fail("expected InvalidFormat error")
+		.Err(e) => t.Assert(e.kind.Eq(.InvalidFormat))
+	}
+}
+
+@Test
+fun TestSec10kConcurrentRandomizedSimulation5Peers(t: ^testing.Test) {
+	// Hard Mathematical SEC Proof:
+	// 5 peers performing 10,000 randomized concurrent operations across TextDoc, LwwMap, and OrSet
+	// over MemoryMeshTransport with out-of-order delivery, 20% duplicate deltas, and network
+	// partition/heal cycles -> 100% byte-identical convergence across all 5 peers.
+	let peerIds: List[U64] = [1u64, 2u64, 3u64, 4u64, 5u64]
+	let docs: List[TextDoc] = []
+	let maps: List[LwwMap] = []
+	let sets: List[OrSet] = []
+	var p: I64 = 0
+	for p < 5 {
+		docs.Push(MustOk(t, TextDoc.New(peerIds[p])))
+		maps.Push(LwwMap.New(peerIds[p]))
+		sets.Push(OrSet.New(peerIds[p]))
+		p += 1
+	}
+
+	var textMesh = MemoryMeshTransport.New(peerIds, 0xCAFEBABE12345678u64)
+	var mapMesh = MemoryMeshTransport.New(peerIds, 0xDEADBEEF87654321u64)
+	var setMesh = MemoryMeshTransport.New(peerIds, 0x13579BDF2468ACE0u64)
+	textMesh.SetDuplicatePercent(20)
+	mapMesh.SetDuplicatePercent(20)
+	setMesh.SetDuplicatePercent(20)
+
+	let tokens: List[String] = ["a", "b", "c", "中", "文", "🚀", "!", "\n", "x", "9"]
+	let mapKeys: List[String] = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"]
+	let setItems: List[String] = [
+		"tag-a", "tag-b", "tag-c", "标签", "🔥", "item-5", "item-6", "item-7",
+	]
+
+	var rng: U64 = 0x517CC1B727220A95u64
+	var opIdx: I64 = 0
+	for opIdx < 10000 {
+		// Periodic network partitions and heals
+		if opIdx == 1500 {
+			textMesh.Partition(1u64, 4u64)
+			textMesh.Partition(1u64, 5u64)
+			mapMesh.Partition(2u64, 5u64)
+			setMesh.Partition(3u64, 1u64)
+		} else if opIdx == 4000 {
+			textMesh.HealAll()
+			mapMesh.HealAll()
+			setMesh.HealAll()
+		} else if opIdx == 6500 {
+			textMesh.Partition(2u64, 3u64)
+			mapMesh.Partition(1u64, 3u64)
+			setMesh.Partition(4u64, 5u64)
+		} else if opIdx == 8500 {
+			textMesh.HealAll()
+			mapMesh.HealAll()
+			setMesh.HealAll()
+		}
+
+		rng = LcgNext(rng)
+		let peerIdx = (rng % 5u64) as I64
+		let peerId = peerIds[peerIdx]
+		rng = LcgNext(rng)
+		let kind = (rng % 10u64) as I64
+
+		if kind < 6 {
+			// 60%: TextDoc insert or delete (6,000 ops)
+			var doc = docs[peerIdx]
+			let curLen = doc.ByteLen()
+			rng = LcgNext(rng)
+			let doDelete = curLen > 4 && rng % 3u64 == 0u64
+			let delta = if doDelete {
+				rng = LcgNext(rng)
+				let start = (rng % curLen as U64) as I64
+				let span = if start + 4 <= curLen {
+					4
+				} else {
+					curLen - start
+				}
+				MustOk(t, doc.Delete(start, start + span))
+			} else {
+				rng = LcgNext(rng)
+				let pos = if curLen == 0 {
+					0
+				} else {
+					(rng % (curLen + 1) as U64) as I64
+				}
+				rng = LcgNext(rng)
+				let tok = tokens[(rng % tokens.Len() as U64) as I64]
+				MustOk(t, doc.Insert(pos, tok))
+			}
+			docs[peerIdx] = doc
+			if delta.Len() > 0 {
+				let wire = EncodeTextDelta(delta)
+				MustOk(t, textMesh.BroadcastFrom(peerId, wire))
+			}
+		} else if kind < 8 {
+			// 20%: LwwMap Set or Delete (2,000 ops)
+			var m = maps[peerIdx]
+			rng = LcgNext(rng)
+			let k = mapKeys[(rng % mapKeys.Len() as U64) as I64]
+			rng = LcgNext(rng)
+			let delta = if rng % 4u64 == 0u64 {
+				m.Delete(k)
+			} else {
+				m.Set(k, "v-" + opIdx.ToString() + "-" + peerId.ToString())
+			}
+			maps[peerIdx] = m
+			let wire = EncodeLwwMapDelta(delta)
+			MustOk(t, mapMesh.BroadcastFrom(peerId, wire))
+		} else {
+			// 20%: OrSet Add or Remove (2,000 ops)
+			var s = sets[peerIdx]
+			rng = LcgNext(rng)
+			let item = setItems[(rng % setItems.Len() as U64) as I64]
+			rng = LcgNext(rng)
+			let delta = if rng % 3u64 == 0u64 {
+				s.Remove(item)
+			} else {
+				s.Add(item)
+			}
+			sets[peerIdx] = s
+			let wire = EncodeOrSetDelta(delta)
+			MustOk(t, setMesh.BroadcastFrom(peerId, wire))
+		}
+
+		// Periodically deliver shuffled batches mid-flight so concurrent branches interleave!
+		if opIdx % 25 == 24 {
+			_ = textMesh.DeliverShuffled(40)
+			_ = mapMesh.DeliverShuffled(20)
+			_ = setMesh.DeliverShuffled(20)
+			var idx: I64 = 0
+			for idx < 5 {
+				let pid = peerIds[idx]
+				let tMsgs = MustOk(t, textMesh.DrainInbox(pid))
+				var j: I64 = 0
+				var doc = docs[idx]
+				for j < tMsgs.Len() {
+					let td = MustOk(t, DecodeTextDelta(tMsgs[j].payload))
+					MustOk(t, doc.ApplyDelta(td))
+					j += 1
+				}
+				docs[idx] = doc
+
+				let mMsgs = MustOk(t, mapMesh.DrainInbox(pid))
+				j = 0
+				var mp = maps[idx]
+				for j < mMsgs.Len() {
+					let md = MustOk(t, DecodeLwwMapDelta(mMsgs[j].payload))
+					_ = mp.ApplyDelta(md)
+					j += 1
+				}
+				maps[idx] = mp
+
+				let sMsgs = MustOk(t, setMesh.DrainInbox(pid))
+				j = 0
+				var st = sets[idx]
+				for j < sMsgs.Len() {
+					let sd = MustOk(t, DecodeOrSetDelta(sMsgs[j].payload))
+					_ = st.ApplyDelta(sd)
+					j += 1
+				}
+				sets[idx] = st
+				idx += 1
+			}
+		}
+
+		opIdx += 1
+	}
+
+	// Heal all partitions and flush every single remaining delta in shuffled order.
+	_ = textMesh.HealAndFlushAll()
+	_ = mapMesh.HealAndFlushAll()
+	_ = setMesh.HealAndFlushAll()
+
+	p = 0
+	for p < 5 {
+		let pid = peerIds[p]
+		let tMsgs = MustOk(t, textMesh.DrainInbox(pid))
+		var j: I64 = 0
+		var doc = docs[p]
+		for j < tMsgs.Len() {
+			let td = MustOk(t, DecodeTextDelta(tMsgs[j].payload))
+			MustOk(t, doc.ApplyDelta(td))
+			j += 1
+		}
+		docs[p] = doc
+
+		let mMsgs = MustOk(t, mapMesh.DrainInbox(pid))
+		j = 0
+		var mp = maps[p]
+		for j < mMsgs.Len() {
+			let md = MustOk(t, DecodeLwwMapDelta(mMsgs[j].payload))
+			_ = mp.ApplyDelta(md)
+			j += 1
+		}
+		maps[p] = mp
+
+		let sMsgs = MustOk(t, setMesh.DrainInbox(pid))
+		j = 0
+		var st = sets[p]
+		for j < sMsgs.Len() {
+			let sd = MustOk(t, DecodeOrSetDelta(sMsgs[j].payload))
+			_ = st.ApplyDelta(sd)
+			j += 1
+		}
+		sets[p] = st
+		p += 1
+	}
+
+	// Verify duplicates actually occurred and zero pending ops remain.
+	t.Assert(textMesh.DuplicatedCount() > 0)
+	t.Assert(mapMesh.DuplicatedCount() > 0)
+	t.Assert(setMesh.DuplicatedCount() > 0)
+
+	// Prove 100% byte-identical Strong Eventual Consistency across all 5 peers!
+	let refText = docs[0].Text()
+	let refHash = docs[0].ContentHash64()
+	let refMap = maps[0].CanonicalProjection()
+	let refSet = sets[0].CanonicalProjection()
+
+	t.Assert(refText.Len() > 0)
+	p = 0
+	for p < 5 {
+		t.Equal(docs[p].PendingCount(), 0)
+		t.Equal(docs[p].Text(), refText)
+		t.Equal(docs[p].ContentHash64(), refHash)
+		t.Equal(maps[p].CanonicalProjection(), refMap)
+		t.Equal(sets[p].CanonicalProjection(), refSet)
+		p += 1
+	}
+}

@@ -1,0 +1,286 @@
+//! `CrdtTransport` DIP trait and deterministic `MemoryMeshTransport` supporting
+//! out-of-order delivery, duplicate delivery, and network partition/heal simulation.
+
+import bytes
+
+/// Envelope delivered between CRDT peers over a `CrdtTransport`.
+pub struct TransportMessage {
+	pub fromPeer: U64
+	pub toPeer: U64
+	pub payload: List[U8]
+}
+
+/// Dependency-inversion transport contract for shipping encoded CRDT deltas across peers.
+pub trait CrdtTransport {
+	/// Returns the local peer ID attached to this transport endpoint.
+	fun PeerId(self) -> U64
+
+	/// Broadcasts an encoded delta frame to all other connected peers.
+	fun Broadcast(var self, payload: List[U8]) -> Unit ! CrdtError
+
+	/// Sends an encoded delta frame directly to `targetPeer`.
+	fun SendTo(var self, targetPeer: U64, payload: List[U8]) -> Unit ! CrdtError
+
+	/// Drains all delivered messages currently waiting in this peer's inbox.
+	fun PollInbox(var self) -> List[TransportMessage] ! CrdtError
+}
+
+/// Link partition pair `(a, b)` where traffic between `a` and `b` is held until healed.
+struct PartitionLink {
+	a: U64
+	b: U64
+}
+
+/// Shared deterministic in-memory mesh network simulating out-of-order delivery,
+/// duplicate delivery, and symmetric network partitions with lossless heal replay.
+pub struct MemoryMeshTransport {
+	localPeer: U64
+	peers: List[U64]
+	inFlight: List[TransportMessage]
+	inboxes: Map[U64, List[TransportMessage]]
+	partitions: List[PartitionLink]
+	rngState: U64
+	duplicatePercent: I64
+	deliveredCount: I64
+	duplicatedCount: I64
+}
+
+def MemoryMeshTransport {
+	/// Creates a deterministic mesh simulator for `peers` with PRNG `seed`.
+	pub fun New(peers: List[U64], seed: U64) -> MemoryMeshTransport {
+		let boxes: Map[U64, List[TransportMessage]] = [:]
+		let peerCopy: List[U64] = []
+		var i: I64 = 0
+		for i < peers.Len() {
+			peerCopy.Push(peers[i])
+			boxes.Set(peers[i], [])
+			i += 1
+		}
+		let first = if peerCopy.Len() > 0 {
+			peerCopy[0]
+		} else {
+			1u64
+		}
+		let s = if seed == 0u64 {
+			0x9E3779B97F4A7C15u64
+		} else {
+			seed
+		}
+		MemoryMeshTransport{
+			localPeer: first
+			peers: peerCopy
+			inFlight: []
+			inboxes: boxes
+			partitions: []
+			rngState: s
+			duplicatePercent: 0
+			deliveredCount: 0
+			duplicatedCount: 0
+		}
+	}
+
+	/// Sets the active local peer for `CrdtTransport` trait calls.
+	pub fun SetLocalPeer(var self, peerId: U64) {
+		self.localPeer = peerId
+	}
+
+	/// Configures percentage chance (`0..100`) that each delivered packet is also duplicated.
+	pub fun SetDuplicatePercent(var self, pct: I64) {
+		if pct < 0 {
+			self.duplicatePercent = 0
+		} else if pct > 100 {
+			self.duplicatePercent = 100
+		} else {
+			self.duplicatePercent = pct
+		}
+	}
+
+	/// Number of packets currently waiting in flight.
+	pub fun InFlightCount(self) -> I64 {
+		self.inFlight.Len()
+	}
+
+	/// Total packets delivered to peer inboxes.
+	pub fun DeliveredCount(self) -> I64 {
+		self.deliveredCount
+	}
+
+	/// Total duplicate packets injected into delivery.
+	pub fun DuplicatedCount(self) -> I64 {
+		self.duplicatedCount
+	}
+
+	/// Partitions traffic bidirectionally between `peerA` and `peerB` (messages stay buffered until healed).
+	pub fun Partition(var self, peerA: U64, peerB: U64) {
+		if self.IsPartitioned(peerA, peerB) {
+			return
+		}
+		self.partitions.Push(PartitionLink{ a: peerA; b: peerB })
+	}
+
+	/// Heals any partition between `peerA` and `peerB`.
+	pub fun Heal(var self, peerA: U64, peerB: U64) {
+		let kept: List[PartitionLink] = []
+		var i: I64 = 0
+		for i < self.partitions.Len() {
+			let p = self.partitions[i]
+			let matches = (p.a == peerA && p.b == peerB) || (p.a == peerB && p.b == peerA)
+			if !matches {
+				kept.Push(p)
+			}
+			i += 1
+		}
+		self.partitions = kept
+	}
+
+	/// Heals all active network partitions.
+	pub fun HealAll(var self) {
+		self.partitions = []
+	}
+
+	/// Returns `true` if `peerA` and `peerB` are currently partitioned.
+	pub fun IsPartitioned(self, peerA: U64, peerB: U64) -> Bool {
+		var i: I64 = 0
+		for i < self.partitions.Len() {
+			let p = self.partitions[i]
+			if (p.a == peerA && p.b == peerB) || (p.a == peerB && p.b == peerA) {
+				return true
+			}
+			i += 1
+		}
+		false
+	}
+
+	/// Broadcasts `payload` from `fromPeer` to every other peer in the mesh.
+	pub fun BroadcastFrom(var self, fromPeer: U64, payload: List[U8]) -> Unit ! CrdtError {
+		var i: I64 = 0
+		for i < self.peers.Len() {
+			let dst = self.peers[i]
+			if dst != fromPeer {
+				self.inFlight.Push(TransportMessage{ fromPeer: fromPeer; toPeer: dst; payload: bytes.CloneBytes(payload) })
+			}
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	/// Sends `payload` from `fromPeer` to `toPeer`.
+	pub fun SendFrom(var self, fromPeer: U64, toPeer: U64, payload: List[U8]) -> Unit ! CrdtError {
+		if self.inboxes.Get(toPeer).IsNone() {
+			return .Err(CrdtError.New(.TransportFailure, "crdt mesh: unknown destination peer"))
+		}
+		self.inFlight.Push(TransportMessage{
+			fromPeer: fromPeer
+			toPeer: toPeer
+			payload: bytes.CloneBytes(payload)
+		})
+		.Ok(.())
+	}
+
+	/// Delivers up to `maxPackets` non-partitioned packets in randomized out-of-order sequence
+	/// (optionally injecting duplicates according to `duplicatePercent`).
+	pub fun DeliverShuffled(var self, maxPackets: I64) -> I64 {
+		var delivered: I64 = 0
+		for delivered < maxPackets && self.inFlight.Len() > 0 {
+			// Pick a random starting index and scan for a deliverable (non-partitioned) packet.
+			let n = self.inFlight.Len()
+			let start = (self.NextRand() % n as U64) as I64
+			var found: I64 = -1
+			var step: I64 = 0
+			for step < n {
+				let idx = (start + step) % n
+				let msg = self.inFlight[idx]
+				if !self.IsPartitioned(msg.fromPeer, msg.toPeer) {
+					found = idx
+					break
+				}
+				step += 1
+			}
+			if found < 0 {
+				break
+			}
+			let msg = self.inFlight[found]
+			// Swap-remove from inFlight (preserves chaotic out-of-order behavior in O(1)).
+			let lastIdx = n - 1
+			if found != lastIdx {
+				self.inFlight[found] = self.inFlight[lastIdx]
+			}
+			_ = self.inFlight.Pop()
+
+			self.PushInbox(msg.toPeer, msg)
+			delivered += 1
+			self.deliveredCount += 1
+
+			if self.duplicatePercent > 0 {
+				let roll = (self.NextRand() % 100u64) as I64
+				if roll < self.duplicatePercent {
+					self.PushInbox(msg.toPeer, TransportMessage{
+						fromPeer: msg.fromPeer
+						toPeer: msg.toPeer
+						payload: bytes.CloneBytes(msg.payload)
+					})
+					self.duplicatedCount += 1
+				}
+			}
+		}
+		delivered
+	}
+
+	/// Heals all partitions and delivers every remaining in-flight packet in shuffled order.
+	pub fun HealAndFlushAll(var self) -> I64 {
+		self.HealAll()
+		var total: I64 = 0
+		for self.inFlight.Len() > 0 {
+			let n = self.DeliverShuffled(self.inFlight.Len())
+			if n == 0 {
+				break
+			}
+			total += n
+		}
+		total
+	}
+
+	/// Drains the inbox of `peerId`.
+	pub fun DrainInbox(var self, peerId: U64) -> List[TransportMessage] ! CrdtError {
+		match self.inboxes.Get(peerId) {
+			.Some(q) => {
+				self.inboxes.Set(peerId, [])
+				.Ok(q)
+			}
+			.None => .Err(CrdtError.New(.TransportFailure, "crdt mesh: unknown peer inbox"))
+		}
+	}
+
+	fun PushInbox(var self, peerId: U64, msg: TransportMessage) {
+		if let .Some(q) = self.inboxes.Get(peerId) {
+			q.Push(msg)
+		}
+	}
+
+	fun NextRand(var self) -> U64 {
+		var x = self.rngState
+		x = x ^ (x << 13u64)
+		x = x ^ (x >> 7u64)
+		x = x ^ (x << 17u64)
+		self.rngState = x
+		x
+	}
+}
+
+def MemoryMeshTransport: CrdtTransport {
+	pub fun PeerId(self) -> U64 {
+		self.localPeer
+	}
+
+	pub fun Broadcast(var self, payload: List[U8]) -> Unit ! CrdtError {
+		self.BroadcastFrom(self.localPeer, payload)
+	}
+
+	pub fun SendTo(var self, targetPeer: U64, payload: List[U8]) -> Unit ! CrdtError {
+		self.SendFrom(self.localPeer, targetPeer, payload)
+	}
+
+	pub fun PollInbox(var self) -> List[TransportMessage] ! CrdtError {
+		self.DrainInbox(self.localPeer)
+	}
+}

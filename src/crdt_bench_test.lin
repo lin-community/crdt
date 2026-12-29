@@ -1,0 +1,64 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun Build10kOps() -> TextDelta {
+	var doc = match TextDoc.New(1u64) {
+		.Ok(d) => d
+		.Err(_) => panic "doc init failed"
+	}
+	let allOps: List[TextOp] = []
+	var i: I64 = 0
+	for i < 10000 {
+		let pos = if i % 4 == 0 { 0 } else { doc.ByteLen() }
+		let d = match doc.Insert(pos, "a") {
+			.Ok(v) => v
+			.Err(_) => panic "insert failed"
+		}
+		var j: I64 = 0
+		for j < d.ops.Len() {
+			allOps.Push(d.ops[j])
+			j += 1
+		}
+		i += 1
+	}
+	TextDelta{ ops: allOps }
+}
+
+@Bench
+fun BenchCrdtApply10kOps(b: ^testing.Bench) {
+	let delta = Build10kOps()
+	b.Iter { =>
+		var replica = match TextDoc.New(2u64) {
+			.Ok(d) => d
+			.Err(_) => panic "replica init failed"
+		}
+		match replica.ApplyDelta(delta) {
+			.Ok(_) => {}
+			.Err(_) => panic "apply failed"
+		}
+		b.Keep(replica.ByteLen())
+	}
+}
+
+@Bench
+fun BenchCrdtDeltaEncodeDecode(b: ^testing.Bench) {
+	var doc = match TextDoc.New(1u64) {
+		.Ok(d) => d
+		.Err(_) => panic "doc init failed"
+	}
+	let delta = match doc.Insert(0, "Collaborative CRDT 实时协同编辑🚀 benchmark payload 0123456789!") {
+		.Ok(d) => d
+		.Err(_) => panic "insert failed"
+	}
+	let sample = EncodeTextDelta(delta)
+	b.SetBytes(sample.Len())
+	b.Iter { =>
+		let wire = EncodeTextDelta(delta)
+		let decoded = match DecodeTextDelta(wire) {
+			.Ok(d) => d
+			.Err(_) => panic "decode failed"
+		}
+		b.Keep(wire.Len() + decoded.Len())
+	}
+}

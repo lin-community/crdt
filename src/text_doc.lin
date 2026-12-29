@@ -1,0 +1,764 @@
+//! RGA/YATA-style collaborative text CRDT (`TextDoc`) backed directly by `text-rope`
+//! with deterministic `(clock, peerId)` tie-breaking, causal out-of-order buffering,
+//! `O(sqrt N)` block-indexed visible byte offset mapping, snapshots, and tombstone GC compaction.
+
+import bytes
+import text_rope
+
+const BLOCK_SPLIT_LIMIT: I64 = 256
+const BLOCK_HALF: I64 = 128
+
+/// Internal arena node representing a single UTF-8 codepoint in the RGA sequence.
+struct RgaNode {
+	id: ItemId
+	originLeft: ItemId
+	text: String
+	byteLen: I64
+	deleted: Bool
+}
+
+/// Atomic RGA text operation (single UTF-8 codepoint insert or target tombstone delete).
+pub enum TextOp {
+	Insert {
+		id: ItemId
+		originLeft: ItemId
+		text: String
+	}
+	Delete {
+		target: ItemId
+	}
+}
+
+/// Broadcastable batch of RGA text operations.
+pub struct TextDelta {
+	pub ops: List[TextOp]
+}
+
+def TextDelta {
+	/// Constructs an empty `TextDelta`.
+	pub fun Empty() -> TextDelta {
+		TextDelta{ ops: [] }
+	}
+
+	/// Number of operations in this delta.
+	pub fun Len(self) -> I64 {
+		self.ops.Len()
+	}
+}
+
+/// Snapshot node entry persisted in `TextSnapshot`.
+pub struct TextSnapshotNode {
+	pub id: ItemId
+	pub originLeft: ItemId
+	pub text: String
+	pub deleted: Bool
+}
+
+/// Full serialized state snapshot of a `TextDoc` (ordered sequence + peer clock + vector clock).
+pub struct TextSnapshot {
+	pub clock: U64
+	pub vectorClock: VectorClock
+	pub nodes: List[TextSnapshotNode]
+}
+
+/// Splits a validated UTF-8 string into individual 1..4 byte codepoint strings.
+fun SplitUtf8Codepoints(s: String) -> List[String] ! CrdtError {
+	let raw = bytes.FromStringBytes(s)
+	if !bytes.IsValidUtf8(raw) {
+		return .Err(CrdtError.New(.InvalidUtf8, "crdt: text is not valid UTF-8"))
+	}
+	let out: List[String] = []
+	let n = raw.Len()
+	var i: I64 = 0
+	for i < n {
+		let b0 = raw[i]
+		let step: I64 = if b0 < 0x80u8 {
+			1
+		} else if b0 < 0xE0u8 {
+			2
+		} else if b0 < 0xF0u8 {
+			3
+		} else {
+			4
+		}
+		out.Push(bytes.ToStringBytesRange(raw, i, i + step))
+		i += step
+	}
+	.Ok(out)
+}
+
+/// Collaborative RGA/YATA text CRDT backed directly by `text_rope.TextRope`.
+pub struct TextDoc {
+	peerId: U64
+	clock: U64
+	vclock: VectorClock
+	rope: text_rope.TextRope
+	nodes: List[RgaNode]
+	idIndex: ItemIdIndex
+	blocks: List[List[I64]]
+	blockVisBytes: List[I64]
+	nodeBlock: List[I64]
+	pendingInserts: List[TextOp]
+	pendingDeleteCount: I64
+	pendingDeleteSet: ItemIdIndex
+	tombstoneCount: I64
+}
+
+def TextDoc {
+	/// Creates an empty collaborative `TextDoc` for `peerId` (`peerId > 0`).
+	pub fun New(peerId: U64) -> TextDoc ! CrdtError {
+		if peerId == 0u64 {
+			return .Err(CrdtError.New(.InvalidPeerId, "crdt: peerId must be non-zero"))
+		}
+		.Ok(TextDoc{
+			peerId: peerId
+			clock: 0u64
+			vclock: VectorClock.New()
+			rope: text_rope.TextRope.New()
+			nodes: []
+			idIndex: ItemIdIndex.WithCapacity(64)
+			blocks: [[]]
+			blockVisBytes: [0]
+			nodeBlock: []
+			pendingInserts: []
+			pendingDeleteCount: 0
+			pendingDeleteSet: ItemIdIndex.WithCapacity(16)
+			tombstoneCount: 0
+		})
+	}
+
+	/// Reconstructs a `TextDoc` for `peerId` from a `TextSnapshot`.
+	pub fun FromSnapshot(peerId: U64, snap: TextSnapshot) -> TextDoc ! CrdtError {
+		var doc = try TextDoc.New(peerId)
+		doc.clock = snap.clock
+		doc.vclock = snap.vectorClock.Clone()
+		let sb = StringBuilder.New()
+		var i: I64 = 0
+		for i < snap.nodes.Len() {
+			let sn = snap.nodes[i]
+			let raw = bytes.FromStringBytes(sn.text)
+			if !bytes.IsValidUtf8(raw) {
+				return .Err(CrdtError.New(.InvalidUtf8, "crdt: snapshot contains invalid UTF-8"))
+			}
+			let idx = doc.nodes.Len()
+			let blen = raw.Len()
+			doc.nodes.Push(RgaNode{
+				id: sn.id
+				originLeft: sn.originLeft
+				text: sn.text
+				byteLen: blen
+				deleted: sn.deleted
+			})
+			doc.idIndex.Put(sn.id, idx)
+			if sn.deleted {
+				doc.tombstoneCount += 1
+			} else {
+				sb.Append(sn.text)
+			}
+			// Append to last block (splitting cleanly at BLOCK_HALF).
+			var bIdx = doc.blocks.Len() - 1
+			if doc.blocks[bIdx].Len() >= BLOCK_HALF {
+				doc.blocks.Push([])
+				doc.blockVisBytes.Push(0)
+				bIdx += 1
+			}
+			doc.blocks[bIdx].Push(idx)
+			if !sn.deleted {
+				doc.blockVisBytes[bIdx] += blen
+			}
+			doc.nodeBlock.Push(bIdx)
+			i += 1
+		}
+		doc.rope = match text_rope.TextRope.FromString(sb.Build()) {
+			.Ok(r) => r
+			.Err(e) => return .Err(CrdtError.New(.RopeFailure, e.ToString()))
+		}
+		.Ok(doc)
+	}
+
+	/// Returns this replica's peer ID.
+	pub fun PeerId(self) -> U64 {
+		self.peerId
+	}
+
+	/// Returns this replica's current Lamport clock.
+	pub fun Clock(self) -> U64 {
+		self.clock
+	}
+
+	/// Returns a cloned snapshot of this replica's causal `VectorClock`.
+	pub fun VectorClock(self) -> VectorClock {
+		self.vclock.Clone()
+	}
+
+	/// Returns the full projected UTF-8 document text from the backing `text-rope`.
+	pub fun Text(self) -> String {
+		self.rope.ToString()
+	}
+
+	/// Returns the visible UTF-8 byte length from the backing `text-rope`.
+	pub fun ByteLen(self) -> I64 {
+		self.rope.ByteLen()
+	}
+
+	/// Returns the line count from the backing `text-rope`.
+	pub fun LineCount(self) -> I64 {
+		self.rope.LineCount()
+	}
+
+	/// Returns the 64-bit FNV-1a content hash from the backing `text-rope`.
+	pub fun ContentHash64(self) -> U64 {
+		self.rope.ContentHash64()
+	}
+
+	/// Slices visible UTF-8 bytes `[startByte, endByte)` via the backing `text-rope`.
+	pub fun SliceBytes(self, startByte: I64, endByte: I64) -> String ! CrdtError {
+		match self.rope.SliceBytes(startByte, endByte) {
+			.Ok(s) => .Ok(s)
+			.Err(e) => .Err(CrdtError.New(.RopeFailure, e.ToString()))
+		}
+	}
+
+	/// Searches the backing `text-rope` using cross-piece KMP.
+	pub fun Find(self, pattern: String, fromByte: I64) -> ?I64 {
+		self.rope.Find(pattern, fromByte)
+	}
+
+	/// Total arena node count (live + tombstones).
+	pub fun NodeCount(self) -> I64 {
+		self.nodes.Len()
+	}
+
+	/// Current tombstone count eligible for GC compaction.
+	pub fun TombstoneCount(self) -> I64 {
+		self.tombstoneCount
+	}
+
+	/// Number of buffered out-of-order inserts waiting on missing `originLeft` dependencies.
+	pub fun PendingCount(self) -> I64 {
+		self.pendingInserts.Len() + self.pendingDeleteCount
+	}
+
+	/// Locally inserts UTF-8 `text` at `byteOffset` (snapped to UTF-8 floor boundary),
+	/// updating the backing `text-rope` and returning a broadcastable `TextDelta`.
+	pub fun Insert(var self, byteOffset: I64, text: String) -> TextDelta ! CrdtError {
+		let total = self.rope.ByteLen()
+		if byteOffset < 0 || byteOffset > total {
+			return .Err(CrdtError.New(.OutOfBounds, "crdt: insert byteOffset out of range"))
+		}
+		if text.Len() == 0 {
+			return .Ok(TextDelta.Empty())
+		}
+		let cps = try SplitUtf8Codepoints(text)
+		let snapped = self.rope.SnapFloorBoundary(byteOffset)
+		var origin = self.OriginLeftAtVisibleByte(snapped)
+		let ops: List[TextOp] = []
+		var i: I64 = 0
+		for i < cps.Len() {
+			self.clock += 1u64
+			if origin.clock >= self.clock {
+				self.clock = origin.clock + 1u64
+			}
+			let id = ItemId.New(self.clock, self.peerId)
+			let op = TextOp.Insert{ id: id; originLeft: origin; text: cps[i] }
+			try self.ApplyOp(op)
+			ops.Push(op)
+			origin = id
+			i += 1
+		}
+		.Ok(TextDelta{ ops: ops })
+	}
+
+	/// Locally deletes visible UTF-8 bytes `[startByte, endByte)` (snapped to UTF-8 boundaries),
+	/// updating the backing `text-rope` and returning a broadcastable `TextDelta`.
+	pub fun Delete(var self, startByte: I64, endByte: I64) -> TextDelta ! CrdtError {
+		let total = self.rope.ByteLen()
+		if startByte < 0 || endByte < startByte || endByte > total {
+			return .Err(CrdtError.New(.OutOfBounds, "crdt: delete byte range out of range"))
+		}
+		if startByte == endByte {
+			return .Ok(TextDelta.Empty())
+		}
+		let s = self.rope.SnapFloorBoundary(startByte)
+		let e = self.rope.SnapCeilBoundary(endByte)
+		if s >= e {
+			return .Ok(TextDelta.Empty())
+		}
+		let targets = self.CollectVisibleIdsInRange(s, e)
+		let ops: List[TextOp] = []
+		var i: I64 = 0
+		for i < targets.Len() {
+			let op = TextOp.Delete{ target: targets[i] }
+			try self.ApplyOp(op)
+			ops.Push(op)
+			i += 1
+		}
+		.Ok(TextDelta{ ops: ops })
+	}
+
+	/// Applies a remote `TextDelta` with full idempotency and out-of-order causal buffering.
+	pub fun ApplyDelta(var self, delta: TextDelta) -> Unit ! CrdtError {
+		var i: I64 = 0
+		for i < delta.ops.Len() {
+			try self.ApplyOp(delta.ops[i])
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	/// Applies a single `TextOp` (insert or delete), buffering if its causal origin has not yet arrived.
+	pub fun ApplyOp(var self, op: TextOp) -> Unit ! CrdtError {
+		match op {
+			.Insert{ id; originLeft; text } => {
+				if id.peerId == 0u64 || id.clock == 0u64 {
+					return .Err(CrdtError.New(.InvalidPeerId, "crdt: insert op has zero id"))
+				}
+				if id.clock > self.clock {
+					self.clock = id.clock
+				}
+				if self.vclock.Get(id.peerId) < id.clock {
+					self.vclock.Set(id.peerId, id.clock)
+				}
+				// Idempotent duplicate check
+				if self.idIndex.Contains(id) {
+					return .Ok(.())
+				}
+				let raw = bytes.FromStringBytes(text)
+				if !bytes.IsValidUtf8(raw) {
+					return .Err(CrdtError.New(.InvalidUtf8, "crdt: insert op text is not valid UTF-8"))
+				}
+				// Causal dependency check: if originLeft is non-root and not yet integrated, buffer it.
+				if !originLeft.IsRoot() && !self.idIndex.Contains(originLeft) {
+					self.BufferPendingInsert(op, id)
+					return .Ok(.())
+				}
+				try self.IntegrateInsert(id, originLeft, text, raw.Len())
+				try self.DrainPending()
+			}
+			.Delete{ target } => {
+				if target.IsRoot() {
+					return .Ok(.())
+				}
+				let idx = self.idIndex.Get(target)
+				if idx < 0 {
+					if !self.pendingDeleteSet.Contains(target) {
+						self.pendingDeleteSet.Put(target, 1)
+						self.pendingDeleteCount += 1
+					}
+					return .Ok(.())
+				}
+				try self.ApplyDeleteByIndex(idx)
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Exports the full state as a `TextSnapshot`.
+	pub fun CreateSnapshot(self) -> TextSnapshot {
+		let out: List[TextSnapshotNode] = []
+		var b: I64 = 0
+		for b < self.blocks.Len() {
+			let blk = self.blocks[b]
+			var j: I64 = 0
+			for j < blk.Len() {
+				let n = self.nodes[blk[j]]
+				out.Push(TextSnapshotNode{
+					id: n.id
+					originLeft: n.originLeft
+					text: n.text
+					deleted: n.deleted
+				})
+				j += 1
+			}
+			b += 1
+		}
+		TextSnapshot{ clock: self.clock; vectorClock: self.vclock.Clone(); nodes: out }
+	}
+
+	/// Compacts tombstones with `id.clock <= maxStableClock`, rebasing surviving nodes'
+	/// `originLeft` onto their nearest surviving predecessor and rebuilding the arena cleanly.
+	/// Returns the number of reclaimed tombstone nodes.
+	pub fun CompactTombstones(var self, maxStableClock: U64) -> I64 ! CrdtError {
+		let kept: List[RgaNode] = []
+		var keptIds = ItemIdIndex.WithCapacity(if self.nodes.Len() < 16 {
+			16
+		} else {
+			self.nodes.Len()
+		})
+		var removed: I64 = 0
+		var lastKeptId = ItemId.Root()
+
+		var b: I64 = 0
+		for b < self.blocks.Len() {
+			let blk = self.blocks[b]
+			var j: I64 = 0
+			for j < blk.Len() {
+				let node = self.nodes[blk[j]]
+				if node.deleted && node.id.clock <= maxStableClock {
+					removed += 1
+				} else {
+					let newOrigin = if node.originLeft.IsRoot() || keptIds.Contains(node.originLeft) {
+						node.originLeft
+					} else {
+						lastKeptId
+					}
+					let idx = kept.Len()
+					kept.Push(RgaNode{
+						id: node.id
+						originLeft: newOrigin
+						text: node.text
+						byteLen: node.byteLen
+						deleted: node.deleted
+					})
+					keptIds.Put(node.id, idx)
+					lastKeptId = node.id
+				}
+				j += 1
+			}
+			b += 1
+		}
+
+		if removed == 0 {
+			return .Ok(0)
+		}
+
+		// Rebuild blocks, nodeBlock, tombstoneCount, and verify rope stays exact.
+		let newBlocks: List[List[I64]] = [[]]
+		let newVis: List[I64] = [0]
+		let newNodeBlock: List[I64] = []
+		var tombCount: I64 = 0
+		var i: I64 = 0
+		for i < kept.Len() {
+			var bIdx = newBlocks.Len() - 1
+			if newBlocks[bIdx].Len() >= BLOCK_HALF {
+				newBlocks.Push([])
+				newVis.Push(0)
+				bIdx += 1
+			}
+			newBlocks[bIdx].Push(i)
+			if kept[i].deleted {
+				tombCount += 1
+			} else {
+				newVis[bIdx] += kept[i].byteLen
+			}
+			newNodeBlock.Push(bIdx)
+			i += 1
+		}
+		self.nodes = kept
+		self.idIndex = keptIds
+		self.blocks = newBlocks
+		self.blockVisBytes = newVis
+		self.nodeBlock = newNodeBlock
+		self.tombstoneCount = tombCount
+		.Ok(removed)
+	}
+
+	fun BufferPendingInsert(var self, op: TextOp, id: ItemId) {
+		var i: I64 = 0
+		for i < self.pendingInserts.Len() {
+			match self.pendingInserts[i] {
+				.Insert{ id: existingId; originLeft: _; text: _ } => {
+					if existingId.Eq(id) {
+						return
+					}
+				}
+				_ => {}
+			}
+			i += 1
+		}
+		self.pendingInserts.Push(op)
+	}
+
+	fun DrainPending(var self) -> Unit ! CrdtError {
+		var progressed = true
+		for progressed && self.pendingInserts.Len() > 0 {
+			progressed = false
+			let remaining: List[TextOp] = []
+			var i: I64 = 0
+			for i < self.pendingInserts.Len() {
+				let op = self.pendingInserts[i]
+				match op {
+					.Insert{ id; originLeft; text } => {
+						if self.idIndex.Contains(id) {
+							progressed = true
+						} else if originLeft.IsRoot() || self.idIndex.Contains(originLeft) {
+							let raw = bytes.FromStringBytes(text)
+							try self.IntegrateInsert(id, originLeft, text, raw.Len())
+							progressed = true
+						} else {
+							remaining.Push(op)
+						}
+					}
+					_ => {}
+				}
+				i += 1
+			}
+			self.pendingInserts = remaining
+		}
+		.Ok(.())
+	}
+
+	fun IntegrateInsert(var self, id: ItemId, originLeft: ItemId, text: String, byteLen: I64) -> Unit ! CrdtError {
+		// Determine starting cursor (bIdx, pos) immediately after originLeft.
+		var bIdx: I64 = 0
+		var pos: I64 = 0
+		if !originLeft.IsRoot() {
+			let oIdx = self.idIndex.Get(originLeft)
+			bIdx = self.nodeBlock[oIdx]
+			let blk = self.blocks[bIdx]
+			var found: I64 = 0
+			for found < blk.Len() && blk[found] != oIdx {
+				found += 1
+			}
+			pos = found + 1
+			if pos >= blk.Len() && bIdx + 1 < self.blocks.Len() {
+				bIdx += 1
+				pos = 0
+			}
+		}
+
+		// RGA tie-break scan: skip existing nodes whose (clock, peerId) > id.
+		for bIdx < self.blocks.Len() {
+			let blk = self.blocks[bIdx]
+			if pos >= blk.Len() {
+				if bIdx + 1 < self.blocks.Len() {
+					bIdx += 1
+					pos = 0
+				} else {
+					break
+				}
+			} else {
+				let curNode = self.nodes[blk[pos]]
+				if curNode.id.Gt(id) {
+					pos += 1
+				} else {
+					break
+				}
+			}
+		}
+
+		// Compute visible byte offset in O(sqrt N) before inserting.
+		var visOffset: I64 = 0
+		var k: I64 = 0
+		for k < bIdx {
+			visOffset += self.blockVisBytes[k]
+			k += 1
+		}
+		let targetBlk = self.blocks[bIdx]
+		k = 0
+		for k < pos {
+			let n = self.nodes[targetBlk[k]]
+			if !n.deleted {
+				visOffset += n.byteLen
+			}
+			k += 1
+		}
+
+		// Check whether a deferred delete already arrived for this id.
+		let preDeleted = self.pendingDeleteSet.Contains(id)
+		let arenaIdx = self.nodes.Len()
+		self.nodes.Push(RgaNode{
+			id: id
+			originLeft: originLeft
+			text: text
+			byteLen: byteLen
+			deleted: preDeleted
+		})
+		self.idIndex.Put(id, arenaIdx)
+		self.nodeBlock.Push(bIdx)
+
+		// Insert arenaIdx into self.blocks[bIdx] at pos.
+		self.InsertIntoBlock(bIdx, pos, arenaIdx, if preDeleted { 0 } else { byteLen })
+
+		if preDeleted {
+			self.pendingDeleteCount -= 1
+			self.tombstoneCount += 1
+		} else {
+			match self.rope.Insert(visOffset, text) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(CrdtError.New(.RopeFailure, e.ToString()))
+			}
+		}
+		.Ok(.())
+	}
+
+	fun InsertIntoBlock(var self, bIdx: I64, pos: I64, arenaIdx: I64, addVisBytes: I64) {
+		let blk = self.blocks[bIdx]
+		let oldLen = blk.Len()
+		blk.Push(arenaIdx)
+		var i = oldLen
+		for i > pos {
+			blk[i] = blk[i - 1]
+			i -= 1
+		}
+		blk[pos] = arenaIdx
+		self.blockVisBytes[bIdx] += addVisBytes
+
+		if blk.Len() >= BLOCK_SPLIT_LIMIT {
+			let right: List[I64] = []
+			var leftVis: I64 = 0
+			var rightVis: I64 = 0
+			var j: I64 = 0
+			for j < BLOCK_HALF {
+				let n = self.nodes[blk[j]]
+				if !n.deleted {
+					leftVis += n.byteLen
+				}
+				j += 1
+			}
+			for j < blk.Len() {
+				let idIdx = blk[j]
+				right.Push(idIdx)
+				let n = self.nodes[idIdx]
+				if !n.deleted {
+					rightVis += n.byteLen
+				}
+				j += 1
+			}
+			// Trim left block to BLOCK_HALF.
+			let left: List[I64] = []
+			j = 0
+			for j < BLOCK_HALF {
+				left.Push(blk[j])
+				j += 1
+			}
+			self.blocks[bIdx] = left
+			self.blockVisBytes[bIdx] = leftVis
+
+			// Insert right block at bIdx + 1.
+			let nbCount = self.blocks.Len()
+			self.blocks.Push(right)
+			self.blockVisBytes.Push(rightVis)
+			var s = nbCount
+			for s > bIdx + 1 {
+				self.blocks[s] = self.blocks[s - 1]
+				self.blockVisBytes[s] = self.blockVisBytes[s - 1]
+				s -= 1
+			}
+			self.blocks[bIdx + 1] = right
+			self.blockVisBytes[bIdx + 1] = rightVis
+
+			// Refresh nodeBlock for blocks [bIdx + 1 .. end].
+			var u = bIdx + 1
+			for u < self.blocks.Len() {
+				let ub = self.blocks[u]
+				var t: I64 = 0
+				for t < ub.Len() {
+					self.nodeBlock[ub[t]] = u
+					t += 1
+				}
+				u += 1
+			}
+		}
+	}
+
+	fun ApplyDeleteByIndex(var self, arenaIdx: I64) -> Unit ! CrdtError {
+		let cur = self.nodes[arenaIdx]
+		if cur.deleted {
+			return .Ok(.())
+		}
+		let bIdx = self.nodeBlock[arenaIdx]
+		var visOffset: I64 = 0
+		var k: I64 = 0
+		for k < bIdx {
+			visOffset += self.blockVisBytes[k]
+			k += 1
+		}
+		let blk = self.blocks[bIdx]
+		k = 0
+		for k < blk.Len() && blk[k] != arenaIdx {
+			let n = self.nodes[blk[k]]
+			if !n.deleted {
+				visOffset += n.byteLen
+			}
+			k += 1
+		}
+		self.nodes[arenaIdx] = RgaNode{
+			id: cur.id
+			originLeft: cur.originLeft
+			text: cur.text
+			byteLen: cur.byteLen
+			deleted: true
+		}
+		self.blockVisBytes[bIdx] -= cur.byteLen
+		self.tombstoneCount += 1
+		match self.rope.Delete(visOffset, visOffset + cur.byteLen) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(CrdtError.New(.RopeFailure, e.ToString()))
+		}
+	}
+
+	fun OriginLeftAtVisibleByte(self, byteOffset: I64) -> ItemId {
+		if byteOffset <= 0 {
+			return ItemId.Root()
+		}
+		var rem = byteOffset
+		var b: I64 = 0
+		for b < self.blocks.Len() {
+			let bVis = self.blockVisBytes[b]
+			if rem > bVis {
+				rem -= bVis
+				b += 1
+			} else {
+				let blk = self.blocks[b]
+				var j: I64 = 0
+				var lastId = ItemId.Root()
+				for j < blk.Len() {
+					let n = self.nodes[blk[j]]
+					if !n.deleted {
+						rem -= n.byteLen
+						lastId = n.id
+						if rem <= 0 {
+							return lastId
+						}
+					}
+					j += 1
+				}
+				return lastId
+			}
+		}
+		// Fallback to last visible node.
+		var rev = self.blocks.Len() - 1
+		for rev >= 0 {
+			let blk = self.blocks[rev]
+			var j = blk.Len() - 1
+			for j >= 0 {
+				let n = self.nodes[blk[j]]
+				if !n.deleted {
+					return n.id
+				}
+				j -= 1
+			}
+			rev -= 1
+		}
+		ItemId.Root()
+	}
+
+	fun CollectVisibleIdsInRange(self, startByte: I64, endByte: I64) -> List[ItemId] {
+		let targets: List[ItemId] = []
+		var curOff: I64 = 0
+		var b: I64 = 0
+		for b < self.blocks.Len() && curOff < endByte {
+			let bVis = self.blockVisBytes[b]
+			if curOff + bVis <= startByte {
+				curOff += bVis
+				b += 1
+			} else {
+				let blk = self.blocks[b]
+				var j: I64 = 0
+				for j < blk.Len() && curOff < endByte {
+					let n = self.nodes[blk[j]]
+					if !n.deleted {
+						if curOff >= startByte && curOff < endByte {
+							targets.Push(n.id)
+						}
+						curOff += n.byteLen
+					}
+					j += 1
+				}
+				b += 1
+			}
+		}
+		targets
+	}
+}

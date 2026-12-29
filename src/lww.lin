@@ -1,0 +1,324 @@
+//! Last-Write-Wins Register (`LwwRegister`) and Last-Write-Wins Map (`LwwMap`) with
+//! deterministic `(timestamp, peerId)` tie-breaking and tombstone compaction.
+
+/// Delta payload for `LwwRegister`.
+pub struct LwwRegisterDelta {
+	pub value: String
+	pub timestamp: U64
+	pub peerId: U64
+}
+
+/// Last-Write-Wins Register with deterministic `(timestamp, peerId)` total order.
+pub struct LwwRegister {
+	peerId: U64
+	value: String
+	timestamp: U64
+	writerPeerId: U64
+}
+
+def LwwRegister {
+	/// Constructs a register owned by `peerId` with an initial value at timestamp 0.
+	pub fun New(peerId: U64, initialValue: String) -> LwwRegister {
+		LwwRegister{
+			peerId: peerId
+			value: initialValue
+			timestamp: 0u64
+			writerPeerId: 0u64
+		}
+	}
+
+	/// Returns the current winning value.
+	pub fun Value(self) -> String {
+		self.value
+	}
+
+	/// Returns the Lamport timestamp of the winning write.
+	pub fun Timestamp(self) -> U64 {
+		self.timestamp
+	}
+
+	/// Returns the peer ID that authored the winning write.
+	pub fun WriterPeerId(self) -> U64 {
+		self.writerPeerId
+	}
+
+	/// Performs a local write, advancing the Lamport timestamp and returning a delta.
+	pub fun Set(var self, value: String) -> LwwRegisterDelta {
+		self.timestamp += 1u64
+		self.writerPeerId = self.peerId
+		self.value = value
+		LwwRegisterDelta{ value: value; timestamp: self.timestamp; peerId: self.writerPeerId }
+	}
+
+	/// Applies a remote delta using deterministic `(timestamp, peerId)` ordering.
+	/// Returns `true` if the register state changed.
+	pub fun ApplyDelta(var self, delta: LwwRegisterDelta) -> Bool {
+		if delta.timestamp > self.timestamp ||
+				(delta.timestamp == self.timestamp && delta.peerId > self.writerPeerId) {
+			self.value = delta.value
+			self.timestamp = delta.timestamp
+			self.writerPeerId = delta.peerId
+			return true
+		}
+		false
+	}
+
+	/// Merges another `LwwRegister` replica into `self`.
+	pub fun Merge(var self, other: LwwRegister) -> Bool {
+		self.ApplyDelta(LwwRegisterDelta{
+			value: other.value
+			timestamp: other.timestamp
+			peerId: other.writerPeerId
+		})
+	}
+}
+
+/// Single LWW entry stored in `LwwMap` (`deleted = true` represents a tombstone).
+pub struct LwwMapEntry {
+	pub key: String
+	pub value: String
+	pub deleted: Bool
+	pub timestamp: U64
+	pub peerId: U64
+}
+
+/// Delta batch for `LwwMap`.
+pub struct LwwMapDelta {
+	pub entries: List[LwwMapEntry]
+}
+
+def LwwMapDelta {
+	/// Constructs an empty delta.
+	pub fun Empty() -> LwwMapDelta {
+		LwwMapDelta{ entries: [] }
+	}
+}
+
+fun SortStrings(arr: List[String]) {
+	let n = arr.Len()
+	var i: I64 = 1
+	for i < n {
+		let key = arr[i]
+		var j = i - 1
+		for j >= 0 && arr[j] > key {
+			arr[j + 1] = arr[j]
+			j -= 1
+		}
+		arr[j + 1] = key
+		i += 1
+	}
+}
+
+/// Last-Write-Wins Map supporting concurrent `Set`, `Delete` (tombstone), delta sync,
+/// full replica merge, deterministic sorted key iteration, and tombstone GC compaction.
+pub struct LwwMap {
+	peerId: U64
+	clock: U64
+	entries: Map[String, LwwMapEntry]
+	keys: List[String]
+}
+
+def LwwMap {
+	/// Creates an empty `LwwMap` owned by `peerId`.
+	pub fun New(peerId: U64) -> LwwMap {
+		LwwMap{
+			peerId: peerId
+			clock: 0u64
+			entries: [:]
+			keys: []
+		}
+	}
+
+	/// Local Lamport clock value.
+	pub fun Clock(self) -> U64 {
+		self.clock
+	}
+
+	/// Sets `key = value` locally and returns a broadcastable `LwwMapDelta`.
+	pub fun Set(var self, key: String, value: String) -> LwwMapDelta {
+		self.clock += 1u64
+		let entry = LwwMapEntry{
+			key: key
+			value: value
+			deleted: false
+			timestamp: self.clock
+			peerId: self.peerId
+		}
+		self.UpsertEntry(entry)
+		LwwMapDelta{ entries: [entry] }
+	}
+
+	/// Tombstone-deletes `key` locally and returns a broadcastable `LwwMapDelta`.
+	pub fun Delete(var self, key: String) -> LwwMapDelta {
+		self.clock += 1u64
+		let entry = LwwMapEntry{
+			key: key
+			value: ""
+			deleted: true
+			timestamp: self.clock
+			peerId: self.peerId
+		}
+		self.UpsertEntry(entry)
+		LwwMapDelta{ entries: [entry] }
+	}
+
+	/// Applies a remote `LwwMapDelta` commutatively and idempotently.
+	pub fun ApplyDelta(var self, delta: LwwMapDelta) -> I64 {
+		var changed: I64 = 0
+		var i: I64 = 0
+		for i < delta.entries.Len() {
+			let inc = delta.entries[i]
+			if inc.timestamp > self.clock {
+				self.clock = inc.timestamp
+			}
+			if self.ApplyEntry(inc) {
+				changed += 1
+			}
+			i += 1
+		}
+		changed
+	}
+
+	/// Merges another `LwwMap` replica into `self`.
+	pub fun Merge(var self, other: LwwMap) -> I64 {
+		let all: List[LwwMapEntry] = []
+		var i: I64 = 0
+		for i < other.keys.Len() {
+			if let .Some(e) = other.entries.Get(other.keys[i]) {
+				all.Push(e)
+			}
+			i += 1
+		}
+		self.ApplyDelta(LwwMapDelta{ entries: all })
+	}
+
+	/// Returns `Some(value)` if `key` exists and is not tombstoned.
+	pub fun Get(self, key: String) -> ?String {
+		match self.entries.Get(key) {
+			.Some(e) => if e.deleted { .None } else { .Some(e.value) }
+			.None => .None
+		}
+	}
+
+	/// Returns `true` if `key` is currently live (present and not deleted).
+	pub fun Contains(self, key: String) -> Bool {
+		self.Get(key).IsSome()
+	}
+
+	/// Returns the number of live (non-tombstoned) keys.
+	pub fun Len(self) -> I64 {
+		var n: I64 = 0
+		var i: I64 = 0
+		for i < self.keys.Len() {
+			if let .Some(e) = self.entries.Get(self.keys[i]) {
+				if !e.deleted {
+					n += 1
+				}
+			}
+			i += 1
+		}
+		n
+	}
+
+	/// Returns the total number of stored entries including tombstones.
+	pub fun TotalEntries(self) -> I64 {
+		self.keys.Len()
+	}
+
+	/// Returns all live keys in deterministic lexicographical order.
+	pub fun Keys(self) -> List[String] {
+		let out: List[String] = []
+		var i: I64 = 0
+		for i < self.keys.Len() {
+			let k = self.keys[i]
+			if let .Some(e) = self.entries.Get(k) {
+				if !e.deleted {
+					out.Push(k)
+				}
+			}
+			i += 1
+		}
+		SortStrings(out)
+		out
+	}
+
+	/// Exports all entries (live + tombstones) as a full state `LwwMapDelta`.
+	pub fun ExportDelta(self) -> LwwMapDelta {
+		let out: List[LwwMapEntry] = []
+		var i: I64 = 0
+		for i < self.keys.Len() {
+			if let .Some(e) = self.entries.Get(self.keys[i]) {
+				out.Push(e)
+			}
+			i += 1
+		}
+		LwwMapDelta{ entries: out }
+	}
+
+	/// Compacts tombstones whose `timestamp <= maxStableTimestamp`, returning count removed.
+	pub fun CompactTombstones(var self, maxStableTimestamp: U64) -> I64 {
+		let keptMap: Map[String, LwwMapEntry] = [:]
+		let keptKeys: List[String] = []
+		var removed: I64 = 0
+		var i: I64 = 0
+		for i < self.keys.Len() {
+			let k = self.keys[i]
+			if let .Some(e) = self.entries.Get(k) {
+				if e.deleted && e.timestamp <= maxStableTimestamp {
+					removed += 1
+				} else {
+					keptMap.Set(k, e)
+					keptKeys.Push(k)
+				}
+			}
+			i += 1
+		}
+		self.entries = keptMap
+		self.keys = keptKeys
+		removed
+	}
+
+	/// Deterministic canonical string projection (`k=v\n` sorted by key) for equality/SEC checks.
+	pub fun CanonicalProjection(self) -> String {
+		let ks = self.Keys()
+		let sb = StringBuilder.New()
+		var i: I64 = 0
+		for i < ks.Len() {
+			let k = ks[i]
+			if let .Some(v) = self.Get(k) {
+				sb.Append(k)
+				sb.Append("=")
+				sb.Append(v)
+				sb.AppendByte(b'\n')
+			}
+			i += 1
+		}
+		sb.Build()
+	}
+
+	fun UpsertEntry(var self, entry: LwwMapEntry) {
+		if self.entries.Get(entry.key).IsNone() {
+			self.keys.Push(entry.key)
+		}
+		self.entries.Set(entry.key, entry)
+	}
+
+	fun ApplyEntry(var self, inc: LwwMapEntry) -> Bool {
+		match self.entries.Get(inc.key) {
+			.Some(cur) => {
+				if inc.timestamp > cur.timestamp ||
+						(inc.timestamp == cur.timestamp && inc.peerId > cur.peerId) ||
+						(inc.timestamp == cur.timestamp && inc.peerId == cur.peerId && inc.deleted && !cur.deleted) {
+					self.entries.Set(inc.key, inc)
+					return true
+				}
+				false
+			}
+			.None => {
+				self.keys.Push(inc.key)
+				self.entries.Set(inc.key, inc)
+				true
+			}
+		}
+	}
+}
