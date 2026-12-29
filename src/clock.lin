@@ -10,26 +10,35 @@ pub struct ItemId {
 
 def ItemId {
 	/// Virtual start-of-sequence root sentinel (`clock = 0, peerId = 0`).
+	@NoGC
+	@Inline
 	pub fun Root() -> ItemId {
 		ItemId{ clock: 0u64; peerId: 0u64 }
 	}
 
 	/// Constructs an `ItemId`.
+	@NoGC
+	@Inline
 	pub fun New(clock: U64, peerId: U64) -> ItemId {
 		ItemId{ clock: clock; peerId: peerId }
 	}
 
 	/// Returns `true` when this is the virtual root sentinel.
+	@NoGC
+	@Inline
 	pub fun IsRoot(self) -> Bool {
 		self.clock == 0u64 && self.peerId == 0u64
 	}
 
 	/// Structural equality.
+	@NoGC
+	@Inline
 	pub fun Eq(self, other: ItemId) -> Bool {
 		self.clock == other.clock && self.peerId == other.peerId
 	}
 
 	/// Deterministic total order comparison: returns `-1`, `0`, or `1` comparing `(clock, peerId)`.
+	@NoGC
 	pub fun Cmp(self, other: ItemId) -> I64 {
 		if self.clock < other.clock {
 			return -1
@@ -47,6 +56,8 @@ def ItemId {
 	}
 
 	/// Returns `true` iff `self > other` under `(clock, peerId)`.
+	@NoGC
+	@Inline
 	pub fun Gt(self, other: ItemId) -> Bool {
 		self.clock > other.clock || (self.clock == other.clock && self.peerId > other.peerId)
 	}
@@ -61,6 +72,8 @@ pub struct ItemIdIndex {
 	mask: U64
 }
 
+@NoGC
+@Inline
 fun HashItemId(clock: U64, peerId: U64) -> U64 {
 	let h1 = clock * 0x9E3779B97F4A7C15u64
 	let h2 = peerId * 0xBF58476D1CE4E5B9u64
@@ -72,12 +85,13 @@ def ItemIdIndex {
 	/// Creates an empty index with initial power-of-two capacity (`>= 16`).
 	pub fun WithCapacity(minCap: I64) -> ItemIdIndex {
 		var cap: I64 = 16
-		for cap < minCap * 2 {
+		let target = if minCap > 0 { minCap * 2 } else { 16 }
+		for cap < target {
 			cap = cap * 2
 		}
-		let clocks: List[U64] = []
-		let peers: List[U64] = []
-		let vals: List[I64] = []
+		let clocks = List[U64].WithCapacity(cap)
+		let peers = List[U64].WithCapacity(cap)
+		let vals = List[I64].WithCapacity(cap)
 		var i: I64 = 0
 		for i < cap {
 			clocks.Push(0u64)
@@ -95,61 +109,84 @@ def ItemIdIndex {
 	}
 
 	/// Looks up `id`, returning `-1` if absent.
+	@Inline
 	pub fun Get(self, id: ItemId) -> I64 {
-		var slot = (HashItemId(id.clock, id.peerId) & self.mask) as I64
+		let vals = self.vals
+		let clocks = self.clocks
+		let peers = self.peers
+		let mask = self.mask
+		var slot = (HashItemId(id.clock, id.peerId) & mask) as I64
 		for {
-			let v = self.vals[slot]
+			let v = vals[slot]
 			if v < 0 {
 				return -1
 			}
-			if self.clocks[slot] == id.clock && self.peers[slot] == id.peerId {
+			if clocks[slot] == id.clock && peers[slot] == id.peerId {
 				return v
 			}
-			slot = (slot as U64 + 1u64 & self.mask) as I64
+			slot = (slot as U64 + 1u64 & mask) as I64
 		}
 		-1
 	}
 
 	/// Returns `true` if `id` is present.
+	@Inline
 	pub fun Contains(self, id: ItemId) -> Bool {
 		self.Get(id) >= 0
+	}
+
+	/// Ensures capacity for at least `minEntries` stored items without intermediate rehashes.
+	fun Reserve(var self, minEntries: I64) {
+		if minEntries * 2 < self.vals.Len() {
+			return
+		}
+		var newCap = self.vals.Len() * 2
+		let target = minEntries * 2
+		for newCap <= target {
+			newCap = newCap * 2
+		}
+		self.RehashTo(newCap)
 	}
 
 	/// Inserts or updates `id -> val` (`val >= 0`).
 	pub fun Put(var self, id: ItemId, val: I64) {
 		if (self.count + 1) * 2 >= self.vals.Len() {
-			self.Grow()
+			self.RehashTo(self.vals.Len() * 2)
 		}
-		var slot = (HashItemId(id.clock, id.peerId) & self.mask) as I64
+		let vals = self.vals
+		let clocks = self.clocks
+		let peers = self.peers
+		let mask = self.mask
+		var slot = (HashItemId(id.clock, id.peerId) & mask) as I64
 		for {
-			let v = self.vals[slot]
+			let v = vals[slot]
 			if v < 0 {
-				self.clocks[slot] = id.clock
-				self.peers[slot] = id.peerId
-				self.vals[slot] = val
+				clocks[slot] = id.clock
+				peers[slot] = id.peerId
+				vals[slot] = val
 				self.count += 1
 				return
 			}
-			if self.clocks[slot] == id.clock && self.peers[slot] == id.peerId {
-				self.vals[slot] = val
+			if clocks[slot] == id.clock && peers[slot] == id.peerId {
+				vals[slot] = val
 				return
 			}
-			slot = (slot as U64 + 1u64 & self.mask) as I64
+			slot = (slot as U64 + 1u64 & mask) as I64
 		}
 	}
 
 	/// Number of stored entries.
+	@Inline
 	pub fun Len(self) -> I64 {
 		self.count
 	}
 
-	fun Grow(var self) {
+	fun RehashTo(var self, newCap: I64) {
 		let oldLen = self.vals.Len()
-		let newCap = oldLen * 2
 		let newMask = (newCap - 1) as U64
-		let nClocks: List[U64] = []
-		let nPeers: List[U64] = []
-		let nVals: List[I64] = []
+		let nClocks = List[U64].WithCapacity(newCap)
+		let nPeers = List[U64].WithCapacity(newCap)
+		let nVals = List[I64].WithCapacity(newCap)
 		var i: I64 = 0
 		for i < newCap {
 			nClocks.Push(0u64)
@@ -157,12 +194,15 @@ def ItemIdIndex {
 			nVals.Push(-1)
 			i += 1
 		}
+		let oldClocks = self.clocks
+		let oldPeers = self.peers
+		let oldVals = self.vals
 		i = 0
 		for i < oldLen {
-			let v = self.vals[i]
+			let v = oldVals[i]
 			if v >= 0 {
-				let c = self.clocks[i]
-				let p = self.peers[i]
+				let c = oldClocks[i]
+				let p = oldPeers[i]
 				var slot = (HashItemId(c, p) & newMask) as I64
 				for nVals[slot] >= 0 {
 					slot = (slot as U64 + 1u64 & newMask) as I64
@@ -200,9 +240,10 @@ def VectorClock {
 
 	/// Returns a deep copy of this vector clock.
 	pub fun Clone(self) -> VectorClock {
-		let out: List[ClockEntry] = []
+		let n = self.entries.Len()
+		let out = List[ClockEntry].WithCapacity(n)
 		var i: I64 = 0
-		for i < self.entries.Len() {
+		for i < n {
 			out.Push(self.entries[i])
 			i += 1
 		}
@@ -211,13 +252,53 @@ def VectorClock {
 
 	/// Returns all non-zero `(peerId, clock)` entries sorted by ascending `peerId`.
 	pub fun Entries(self) -> List[ClockEntry] {
-		let out: List[ClockEntry] = []
+		let n = self.entries.Len()
+		let out = List[ClockEntry].WithCapacity(n)
 		var i: I64 = 0
-		for i < self.entries.Len() {
+		for i < n {
 			out.Push(self.entries[i])
 			i += 1
 		}
 		out
+	}
+
+	/// Advances `peerId`'s entry to `max(current, clock)` in a single pass.
+	@Inline
+	fun BumpMax(var self, peerId: U64, clock: U64) {
+		if clock == 0u64 {
+			return
+		}
+		let entries = self.entries
+		let n = entries.Len()
+		if n == 1 && entries[0].peerId == peerId {
+			if entries[0].clock < clock {
+				entries[0] = ClockEntry{ peerId: peerId; clock: clock }
+			}
+			return
+		}
+		var lo: I64 = 0
+		var hi = n
+		for lo < hi {
+			let mid = lo + (hi - lo) / 2
+			if entries[mid].peerId < peerId {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < n && entries[lo].peerId == peerId {
+			if entries[lo].clock < clock {
+				entries[lo] = ClockEntry{ peerId: peerId; clock: clock }
+			}
+			return
+		}
+		entries.Push(ClockEntry{ peerId: peerId; clock: clock })
+		var i = n
+		for i > lo {
+			entries[i] = entries[i - 1]
+			i -= 1
+		}
+		entries[lo] = ClockEntry{ peerId: peerId; clock: clock }
 	}
 
 	/// Returns the number of tracked peers with non-zero clock values.

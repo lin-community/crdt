@@ -8,7 +8,7 @@ Pure-Lin Conflict-Free Replicated Data Types (CRDT) library for collaborative ed
 
 ```toml
 [dependencies]
-"lin-community/crdt" = "0.1.0"
+"lin-community/crdt" = "0.1.2"
 ```
 
 Requires Lin `>=0.22.0`. Depends on `lin-community/text-rope` and `lin-community/bytes`.
@@ -42,6 +42,15 @@ let delta = try p1.Insert(0, "Hello 世界🚀")
 let wire = crdt.EncodeTextDelta(delta)
 try p2.ApplyDelta(try crdt.DecodeTextDelta(wire))
 ```
+
+## Benchmarks
+
+Measured with `lin bench . --samples 5 --time 200ms` on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`):
+
+| Benchmark | `0.1.1` Baseline | `0.1.2` Optimized | Speedup | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchCrdtDeltaEncodeDecode` | `52.1 us` (`7.6 MB/s`, `181a`) | `17.3 us` (`22.8 MB/s`) | `3.01x` | `5.6 KB` | `60` |
+| `BenchCrdtApply10kOps` | `20.4 ms` (`7.9 MB`, `21,360a`) | `11.9 ms` (`4.8 MB`) | `1.71x` | `4.8 MB` | `329` |
 
 ## License
 

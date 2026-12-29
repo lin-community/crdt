@@ -1,6 +1,6 @@
 [package]
 name = "crdt"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin Conflict-Free Replicated Data Types (RGA/YATA TextDoc backed by text-rope, LwwRegister, LwwMap, OrSet, VectorClock, compact binary delta/snapshot codec, tombstone GC compaction, and CrdtTransport DIP with deterministic MemoryMeshTransport)."

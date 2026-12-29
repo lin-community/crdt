@@ -8,7 +8,7 @@
 
 ```toml
 [dependencies]
-"lin-community/crdt" = "0.1.0"
+"lin-community/crdt" = "0.1.2"
 ```
 
 需要 Lin `>=0.22.0`，依赖 `lin-community/text-rope` 与 `lin-community/bytes`。
@@ -42,6 +42,15 @@ let delta = try p1.Insert(0, "Hello 世界🚀")
 let wire = crdt.EncodeTextDelta(delta)
 try p2.ApplyDelta(try crdt.DecodeTextDelta(wire))
 ```
+
+## 性能基准
+
+在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`）下使用 `lin bench . --samples 5 --time 200ms` 实测：
+
+| 基准项 | `0.1.1` 基线 | `0.1.2` 优化后 | 加速比 | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchCrdtDeltaEncodeDecode` | `52.1 us`（`7.6 MB/s`，`181a`） | `17.3 us`（`22.8 MB/s`） | `3.01x` | `5.6 KB` | `60` |
+| `BenchCrdtApply10kOps` | `20.4 ms`（`7.9 MB`，`21,360a`） | `11.9 ms`（`4.8 MB`） | `1.71x` | `4.8 MB` | `329` |
 
 ## 许可证
 

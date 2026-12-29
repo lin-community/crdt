@@ -1,7 +1,5 @@
-//! Compact binary Delta & Snapshot encoder/decoder using `bytes` with strict bounds,
+//! Compact binary Delta & Snapshot encoder/decoder with strict bounds,
 //! truncation, UTF-8, limit, and trailing-byte validation.
-
-import bytes
 
 const CODEC_MAGIC_0: U8 = b'C'
 const CODEC_MAGIC_1: U8 = b'R'
@@ -24,6 +22,9 @@ pub const MAX_DECODE_ITEMS: I64 = 1048576
 /// Maximum UTF-8 string byte length per encoded field (4 MiB).
 pub const MAX_DECODE_STRING_BYTES: I64 = 4194304
 
+const DECODE_PREALLOC_CAP: I64 = 4096
+
+@Inline
 fun WriteHeader(out: List[U8], tag: U8) {
 	out.Push(CODEC_MAGIC_0)
 	out.Push(CODEC_MAGIC_1)
@@ -33,30 +34,43 @@ fun WriteHeader(out: List[U8], tag: U8) {
 	out.Push(tag)
 }
 
-fun CheckHeader(buf: List[U8], expectedTag: U8) -> I64 ! CrdtError {
-	if buf.Len() < 6 {
+fun CheckHeaderSlice(data: Slice[U8], expectedTag: U8) -> I64 ! CrdtError {
+	if data.Len() < 6 {
 		return .Err(CrdtError.New(.UnexpectedEof, "crdt codec: truncated header"))
 	}
-	if buf[0] != CODEC_MAGIC_0 || buf[1] != CODEC_MAGIC_1 || buf[2] != CODEC_MAGIC_2 || buf[3] != CODEC_MAGIC_3 {
+	if data[0] != CODEC_MAGIC_0 || data[1] != CODEC_MAGIC_1 || data[2] != CODEC_MAGIC_2 || data[3] != CODEC_MAGIC_3 {
 		return .Err(CrdtError.New(.InvalidFormat, "crdt codec: bad magic bytes"))
 	}
-	if buf[4] != CODEC_VERSION {
+	if data[4] != CODEC_VERSION {
 		return .Err(CrdtError.New(.InvalidFormat, "crdt codec: unsupported format version"))
 	}
-	if buf[5] != expectedTag {
+	if data[5] != expectedTag {
 		return .Err(CrdtError.New(.InvalidFormat, "crdt codec: unexpected payload tag"))
 	}
 	.Ok(6)
 }
 
+@Inline
 fun WriteU64(out: List[U8], v: U64) {
-	bytes.AppendUvarint64(out, v)
+	if v < 0x80u64 {
+		out.Push(v as U8)
+		return
+	}
+	var x = v
+	for x >= 0x80u64 {
+		out.Push(((x & 0x7Fu64) | 0x80u64) as U8)
+		x = x >> 7u64
+	}
+	out.Push(x as U8)
 }
 
+@Inline
 fun WriteString(out: List[U8], s: String) {
-	let raw = bytes.FromStringBytes(s)
-	bytes.AppendUvarint64(out, raw.Len() as U64)
-	bytes.AppendList(out, raw)
+	let raw = s.Bytes()
+	WriteU64(out, raw.Len() as U64)
+	if raw.Len() > 0 {
+		out.AppendSlice(raw)
+	}
 }
 
 struct ReadU64Res {
@@ -64,14 +78,35 @@ struct ReadU64Res {
 	next: I64
 }
 
-fun ReadU64(buf: List[U8], pos: I64) -> ReadU64Res ! CrdtError {
-	if pos < 0 || pos >= buf.Len() {
+@Inline
+fun ReadU64Slice(data: Slice[U8], pos: I64) -> ReadU64Res ! CrdtError {
+	let n = data.Len()
+	if pos < 0 || pos >= n {
 		return .Err(CrdtError.New(.UnexpectedEof, "crdt codec: unexpected EOF reading varint"))
 	}
-	match bytes.ReadUvarint64(buf, pos) {
-		.Ok(dec) => .Ok(ReadU64Res{ val: dec.value; next: dec.next })
-		.Err(_) => .Err(CrdtError.New(.UnexpectedEof, "crdt codec: truncated or overflowing varint"))
+	let b0 = data[pos]
+	if b0 < 0x80u8 {
+		return .Ok(ReadU64Res{ val: b0 as U64; next: pos + 1 })
 	}
+	var val: U64 = (b0 & 0x7Fu8) as U64
+	var shift: U64 = 7u64
+	var i = pos + 1
+	for i < n {
+		let b = data[i]
+		i += 1
+		if shift == 63u64 && b > 1u8 {
+			return .Err(CrdtError.New(.UnexpectedEof, "crdt codec: truncated or overflowing varint"))
+		}
+		val |= ((b & 0x7Fu8) as U64) << shift
+		if b < 0x80u8 {
+			return .Ok(ReadU64Res{ val: val; next: i })
+		}
+		shift += 7u64
+		if shift >= 64u64 {
+			return .Err(CrdtError.New(.UnexpectedEof, "crdt codec: truncated or overflowing varint"))
+		}
+	}
+	.Err(CrdtError.New(.UnexpectedEof, "crdt codec: truncated or overflowing varint"))
 }
 
 struct ReadStrRes {
@@ -79,44 +114,60 @@ struct ReadStrRes {
 	next: I64
 }
 
-fun ReadString(buf: List[U8], pos: I64) -> ReadStrRes ! CrdtError {
-	let lr = try ReadU64(buf, pos)
+@Inline
+fun ReadStringSlice(data: Slice[U8], pos: I64) -> ReadStrRes ! CrdtError {
+	let lr = try ReadU64Slice(data, pos)
 	if lr.val > MAX_DECODE_STRING_BYTES as U64 {
 		return .Err(CrdtError.New(.LimitExceeded, "crdt codec: string length exceeds limit"))
 	}
 	let n = lr.val as I64
 	let start = lr.next
-	if n < 0 || start > buf.Len() || buf.Len() - start < n {
+	if n < 0 || start > data.Len() || data.Len() - start < n {
 		return .Err(CrdtError.New(.UnexpectedEof, "crdt codec: truncated string bytes"))
 	}
 	let end = start + n
-	if !bytes.IsValidUtf8Range(buf, start, end) {
+	let sub = data[start..end]
+	if !IsValidUtf8Slice(sub) {
 		return .Err(CrdtError.New(.InvalidUtf8, "crdt codec: decoded string is not valid UTF-8"))
 	}
-	.Ok(ReadStrRes{ val: bytes.ToStringBytesRange(buf, start, end); next: end })
+	.Ok(ReadStrRes{ val: String.FromBytes(sub); next: end })
 }
 
-fun ReadByte(buf: List[U8], pos: I64) -> U8 ! CrdtError {
-	if pos < 0 || pos >= buf.Len() {
+@Inline
+fun ReadByteSlice(data: Slice[U8], pos: I64) -> U8 ! CrdtError {
+	if pos < 0 || pos >= data.Len() {
 		return .Err(CrdtError.New(.UnexpectedEof, "crdt codec: unexpected EOF reading byte"))
 	}
-	.Ok(buf[pos])
+	.Ok(data[pos])
 }
 
-fun CheckNoTrailing(buf: List[U8], pos: I64) -> Unit ! CrdtError {
-	if pos != buf.Len() {
+@Inline
+fun CheckNoTrailingSlice(data: Slice[U8], pos: I64) -> Unit ! CrdtError {
+	if pos != data.Len() {
 		return .Err(CrdtError.New(.TrailingBytes, "crdt codec: trailing bytes after payload"))
 	}
 	.Ok(.())
 }
 
+@Inline
+fun SafePreallocCap(count: I64) -> I64 {
+	if count <= 0 {
+		0
+	} else if count > DECODE_PREALLOC_CAP {
+		DECODE_PREALLOC_CAP
+	} else {
+		count
+	}
+}
+
 /// Encodes a `TextDelta` into a compact binary frame.
 pub fun EncodeTextDelta(delta: TextDelta) -> List[U8] {
-	let out: List[U8] = []
+	let n = delta.ops.Len()
+	let out = List[U8].WithCapacity(16 + n * 10)
 	WriteHeader(out, TAG_TEXT_DELTA)
-	WriteU64(out, delta.ops.Len() as U64)
+	WriteU64(out, n as U64)
 	var i: I64 = 0
-	for i < delta.ops.Len() {
+	for i < n {
 		match delta.ops[i] {
 			.Insert{ id; originLeft; text } => {
 				out.Push(OP_TEXT_INSERT)
@@ -139,28 +190,29 @@ pub fun EncodeTextDelta(delta: TextDelta) -> List[U8] {
 
 /// Decodes a `TextDelta` from a binary frame with strict bounds and UTF-8 checks.
 pub fun DecodeTextDelta(buf: List[U8]) -> TextDelta ! CrdtError {
-	var pos = try CheckHeader(buf, TAG_TEXT_DELTA)
-	let cr = try ReadU64(buf, pos)
+	let data = buf.AsSlice()
+	var pos = try CheckHeaderSlice(data, TAG_TEXT_DELTA)
+	let cr = try ReadU64Slice(data, pos)
 	pos = cr.next
 	if cr.val > MAX_DECODE_ITEMS as U64 {
 		return .Err(CrdtError.New(.LimitExceeded, "crdt codec: TextDelta op count exceeds limit"))
 	}
 	let count = cr.val as I64
-	let ops: List[TextOp] = []
+	let ops = List[TextOp].WithCapacity(SafePreallocCap(count))
 	var i: I64 = 0
 	for i < count {
-		let opTag = try ReadByte(buf, pos)
+		let opTag = try ReadByteSlice(data, pos)
 		pos += 1
 		if opTag == OP_TEXT_INSERT {
-			let c = try ReadU64(buf, pos)
+			let c = try ReadU64Slice(data, pos)
 			pos = c.next
-			let p = try ReadU64(buf, pos)
+			let p = try ReadU64Slice(data, pos)
 			pos = p.next
-			let oc = try ReadU64(buf, pos)
+			let oc = try ReadU64Slice(data, pos)
 			pos = oc.next
-			let op = try ReadU64(buf, pos)
+			let op = try ReadU64Slice(data, pos)
 			pos = op.next
-			let s = try ReadString(buf, pos)
+			let s = try ReadStringSlice(data, pos)
 			pos = s.next
 			ops.Push(TextOp.Insert{
 				id: ItemId.New(c.val, p.val)
@@ -168,9 +220,9 @@ pub fun DecodeTextDelta(buf: List[U8]) -> TextDelta ! CrdtError {
 				text: s.val
 			})
 		} else if opTag == OP_TEXT_DELETE {
-			let c = try ReadU64(buf, pos)
+			let c = try ReadU64Slice(data, pos)
 			pos = c.next
-			let p = try ReadU64(buf, pos)
+			let p = try ReadU64Slice(data, pos)
 			pos = p.next
 			ops.Push(TextOp.Delete{ target: ItemId.New(c.val, p.val) })
 		} else {
@@ -178,16 +230,17 @@ pub fun DecodeTextDelta(buf: List[U8]) -> TextDelta ! CrdtError {
 		}
 		i += 1
 	}
-	try CheckNoTrailing(buf, pos)
+	try CheckNoTrailingSlice(data, pos)
 	.Ok(TextDelta{ ops: ops })
 }
 
 /// Encodes a `TextSnapshot` into a compact binary frame.
 pub fun EncodeTextSnapshot(snap: TextSnapshot) -> List[U8] {
-	let out: List[U8] = []
+	let vc = snap.vectorClock.Entries()
+	let nodeLen = snap.nodes.Len()
+	let out = List[U8].WithCapacity(24 + vc.Len() * 6 + nodeLen * 10)
 	WriteHeader(out, TAG_TEXT_SNAPSHOT)
 	WriteU64(out, snap.clock)
-	let vc = snap.vectorClock.Entries()
 	WriteU64(out, vc.Len() as U64)
 	var i: I64 = 0
 	for i < vc.Len() {
@@ -195,9 +248,9 @@ pub fun EncodeTextSnapshot(snap: TextSnapshot) -> List[U8] {
 		WriteU64(out, vc[i].clock)
 		i += 1
 	}
-	WriteU64(out, snap.nodes.Len() as U64)
+	WriteU64(out, nodeLen as U64)
 	i = 0
-	for i < snap.nodes.Len() {
+	for i < nodeLen {
 		let n = snap.nodes[i]
 		WriteU64(out, n.id.clock)
 		WriteU64(out, n.id.peerId)
@@ -212,10 +265,11 @@ pub fun EncodeTextSnapshot(snap: TextSnapshot) -> List[U8] {
 
 /// Decodes a `TextSnapshot` from a binary frame with strict bounds and UTF-8 checks.
 pub fun DecodeTextSnapshot(buf: List[U8]) -> TextSnapshot ! CrdtError {
-	var pos = try CheckHeader(buf, TAG_TEXT_SNAPSHOT)
-	let clk = try ReadU64(buf, pos)
+	let data = buf.AsSlice()
+	var pos = try CheckHeaderSlice(data, TAG_TEXT_SNAPSHOT)
+	let clk = try ReadU64Slice(data, pos)
 	pos = clk.next
-	let vcLen = try ReadU64(buf, pos)
+	let vcLen = try ReadU64Slice(data, pos)
 	pos = vcLen.next
 	if vcLen.val > MAX_DECODE_ITEMS as U64 {
 		return .Err(CrdtError.New(.LimitExceeded, "crdt codec: vector clock entries exceed limit"))
@@ -223,35 +277,35 @@ pub fun DecodeTextSnapshot(buf: List[U8]) -> TextSnapshot ! CrdtError {
 	var vclock = VectorClock.New()
 	var i: I64 = 0
 	for i < vcLen.val as I64 {
-		let p = try ReadU64(buf, pos)
+		let p = try ReadU64Slice(data, pos)
 		pos = p.next
-		let c = try ReadU64(buf, pos)
+		let c = try ReadU64Slice(data, pos)
 		pos = c.next
 		vclock.Set(p.val, c.val)
 		i += 1
 	}
-	let nLen = try ReadU64(buf, pos)
+	let nLen = try ReadU64Slice(data, pos)
 	pos = nLen.next
 	if nLen.val > MAX_DECODE_ITEMS as U64 {
 		return .Err(CrdtError.New(.LimitExceeded, "crdt codec: snapshot node count exceeds limit"))
 	}
-	let nodes: List[TextSnapshotNode] = []
+	let nodes = List[TextSnapshotNode].WithCapacity(SafePreallocCap(nLen.val as I64))
 	i = 0
 	for i < nLen.val as I64 {
-		let c = try ReadU64(buf, pos)
+		let c = try ReadU64Slice(data, pos)
 		pos = c.next
-		let p = try ReadU64(buf, pos)
+		let p = try ReadU64Slice(data, pos)
 		pos = p.next
-		let oc = try ReadU64(buf, pos)
+		let oc = try ReadU64Slice(data, pos)
 		pos = oc.next
-		let op = try ReadU64(buf, pos)
+		let op = try ReadU64Slice(data, pos)
 		pos = op.next
-		let delB = try ReadByte(buf, pos)
+		let delB = try ReadByteSlice(data, pos)
 		pos += 1
 		if delB > 1u8 {
 			return .Err(CrdtError.New(.InvalidFormat, "crdt codec: invalid deleted flag"))
 		}
-		let s = try ReadString(buf, pos)
+		let s = try ReadStringSlice(data, pos)
 		pos = s.next
 		nodes.Push(TextSnapshotNode{
 			id: ItemId.New(c.val, p.val)
@@ -261,17 +315,18 @@ pub fun DecodeTextSnapshot(buf: List[U8]) -> TextSnapshot ! CrdtError {
 		})
 		i += 1
 	}
-	try CheckNoTrailing(buf, pos)
+	try CheckNoTrailingSlice(data, pos)
 	.Ok(TextSnapshot{ clock: clk.val; vectorClock: vclock; nodes: nodes })
 }
 
 /// Encodes an `LwwMapDelta` into a compact binary frame.
 pub fun EncodeLwwMapDelta(delta: LwwMapDelta) -> List[U8] {
-	let out: List[U8] = []
+	let n = delta.entries.Len()
+	let out = List[U8].WithCapacity(16 + n * 16)
 	WriteHeader(out, TAG_LWW_MAP_DELTA)
-	WriteU64(out, delta.entries.Len() as U64)
+	WriteU64(out, n as U64)
 	var i: I64 = 0
-	for i < delta.entries.Len() {
+	for i < n {
 		let e = delta.entries[i]
 		WriteString(out, e.key)
 		out.Push(if e.deleted { 1u8 } else { 0u8 })
@@ -287,31 +342,32 @@ pub fun EncodeLwwMapDelta(delta: LwwMapDelta) -> List[U8] {
 
 /// Decodes an `LwwMapDelta` from a binary frame with strict bounds and UTF-8 checks.
 pub fun DecodeLwwMapDelta(buf: List[U8]) -> LwwMapDelta ! CrdtError {
-	var pos = try CheckHeader(buf, TAG_LWW_MAP_DELTA)
-	let cr = try ReadU64(buf, pos)
+	let data = buf.AsSlice()
+	var pos = try CheckHeaderSlice(data, TAG_LWW_MAP_DELTA)
+	let cr = try ReadU64Slice(data, pos)
 	pos = cr.next
 	if cr.val > MAX_DECODE_ITEMS as U64 {
 		return .Err(CrdtError.New(.LimitExceeded, "crdt codec: LwwMapDelta entry count exceeds limit"))
 	}
-	let entries: List[LwwMapEntry] = []
+	let entries = List[LwwMapEntry].WithCapacity(SafePreallocCap(cr.val as I64))
 	var i: I64 = 0
 	for i < cr.val as I64 {
-		let k = try ReadString(buf, pos)
+		let k = try ReadStringSlice(data, pos)
 		pos = k.next
-		let delB = try ReadByte(buf, pos)
+		let delB = try ReadByteSlice(data, pos)
 		pos += 1
 		if delB > 1u8 {
 			return .Err(CrdtError.New(.InvalidFormat, "crdt codec: invalid LwwMap deleted flag"))
 		}
 		var val = ""
 		if delB == 0u8 {
-			let v = try ReadString(buf, pos)
+			let v = try ReadStringSlice(data, pos)
 			pos = v.next
 			val = v.val
 		}
-		let ts = try ReadU64(buf, pos)
+		let ts = try ReadU64Slice(data, pos)
 		pos = ts.next
-		let pid = try ReadU64(buf, pos)
+		let pid = try ReadU64Slice(data, pos)
 		pos = pid.next
 		entries.Push(LwwMapEntry{
 			key: k.val
@@ -322,13 +378,13 @@ pub fun DecodeLwwMapDelta(buf: List[U8]) -> LwwMapDelta ! CrdtError {
 		})
 		i += 1
 	}
-	try CheckNoTrailing(buf, pos)
+	try CheckNoTrailingSlice(data, pos)
 	.Ok(LwwMapDelta{ entries: entries })
 }
 
 /// Encodes an `OrSetDelta` into a compact binary frame.
 pub fun EncodeOrSetDelta(delta: OrSetDelta) -> List[U8] {
-	let out: List[U8] = []
+	let out = List[U8].WithCapacity(16 + delta.added.Len() * 12 + delta.removed.Len() * 4)
 	WriteHeader(out, TAG_ORSET_DELTA)
 	WriteU64(out, delta.added.Len() as U64)
 	var i: I64 = 0
@@ -352,48 +408,49 @@ pub fun EncodeOrSetDelta(delta: OrSetDelta) -> List[U8] {
 
 /// Decodes an `OrSetDelta` from a binary frame with strict bounds and UTF-8 checks.
 pub fun DecodeOrSetDelta(buf: List[U8]) -> OrSetDelta ! CrdtError {
-	var pos = try CheckHeader(buf, TAG_ORSET_DELTA)
-	let ac = try ReadU64(buf, pos)
+	let data = buf.AsSlice()
+	var pos = try CheckHeaderSlice(data, TAG_ORSET_DELTA)
+	let ac = try ReadU64Slice(data, pos)
 	pos = ac.next
 	if ac.val > MAX_DECODE_ITEMS as U64 {
 		return .Err(CrdtError.New(.LimitExceeded, "crdt codec: OrSetDelta added count exceeds limit"))
 	}
-	let added: List[OrSetTagEntry] = []
+	let added = List[OrSetTagEntry].WithCapacity(SafePreallocCap(ac.val as I64))
 	var i: I64 = 0
 	for i < ac.val as I64 {
-		let v = try ReadString(buf, pos)
+		let v = try ReadStringSlice(data, pos)
 		pos = v.next
-		let c = try ReadU64(buf, pos)
+		let c = try ReadU64Slice(data, pos)
 		pos = c.next
-		let p = try ReadU64(buf, pos)
+		let p = try ReadU64Slice(data, pos)
 		pos = p.next
 		added.Push(OrSetTagEntry{ value: v.val; tag: ItemId.New(c.val, p.val) })
 		i += 1
 	}
-	let rc = try ReadU64(buf, pos)
+	let rc = try ReadU64Slice(data, pos)
 	pos = rc.next
 	if rc.val > MAX_DECODE_ITEMS as U64 {
 		return .Err(CrdtError.New(.LimitExceeded, "crdt codec: OrSetDelta removed count exceeds limit"))
 	}
-	let removed: List[ItemId] = []
+	let removed = List[ItemId].WithCapacity(SafePreallocCap(rc.val as I64))
 	i = 0
 	for i < rc.val as I64 {
-		let c = try ReadU64(buf, pos)
+		let c = try ReadU64Slice(data, pos)
 		pos = c.next
-		let p = try ReadU64(buf, pos)
+		let p = try ReadU64Slice(data, pos)
 		pos = p.next
 		removed.Push(ItemId.New(c.val, p.val))
 		i += 1
 	}
-	try CheckNoTrailing(buf, pos)
+	try CheckNoTrailingSlice(data, pos)
 	.Ok(OrSetDelta{ added: added; removed: removed })
 }
 
 /// Encodes a `VectorClock` into a compact binary frame.
 pub fun EncodeVectorClock(vc: VectorClock) -> List[U8] {
-	let out: List[U8] = []
-	WriteHeader(out, TAG_VECTOR_CLOCK)
 	let entries = vc.Entries()
+	let out = List[U8].WithCapacity(12 + entries.Len() * 6)
+	WriteHeader(out, TAG_VECTOR_CLOCK)
 	WriteU64(out, entries.Len() as U64)
 	var i: I64 = 0
 	for i < entries.Len() {
@@ -406,8 +463,9 @@ pub fun EncodeVectorClock(vc: VectorClock) -> List[U8] {
 
 /// Decodes a `VectorClock` from a binary frame with strict bounds validation.
 pub fun DecodeVectorClock(buf: List[U8]) -> VectorClock ! CrdtError {
-	var pos = try CheckHeader(buf, TAG_VECTOR_CLOCK)
-	let cr = try ReadU64(buf, pos)
+	let data = buf.AsSlice()
+	var pos = try CheckHeaderSlice(data, TAG_VECTOR_CLOCK)
+	let cr = try ReadU64Slice(data, pos)
 	pos = cr.next
 	if cr.val > MAX_DECODE_ITEMS as U64 {
 		return .Err(CrdtError.New(.LimitExceeded, "crdt codec: VectorClock entries exceed limit"))
@@ -415,13 +473,13 @@ pub fun DecodeVectorClock(buf: List[U8]) -> VectorClock ! CrdtError {
 	var vc = VectorClock.New()
 	var i: I64 = 0
 	for i < cr.val as I64 {
-		let p = try ReadU64(buf, pos)
+		let p = try ReadU64Slice(data, pos)
 		pos = p.next
-		let c = try ReadU64(buf, pos)
+		let c = try ReadU64Slice(data, pos)
 		pos = c.next
 		vc.Set(p.val, c.val)
 		i += 1
 	}
-	try CheckNoTrailing(buf, pos)
+	try CheckNoTrailingSlice(data, pos)
 	.Ok(vc)
 }
