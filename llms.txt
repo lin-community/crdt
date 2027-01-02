@@ -1,12 +1,41 @@
-# lin-community/crdt
+# crdt (lin-community/crdt) — v0.1.4
 
-Pure-Lin Conflict-Free Replicated Data Types library (`v0.1.1`, `Lin >= 0.22.0-rc.1`).
+> Pure-Lin Conflict-Free Replicated Data Types (CRDT) library: RGA/YATA `TextDoc` backed by `text-rope`, `VectorClock`, `LwwRegister`, `LwwMap`, `OrSet`, compact LEB128 binary delta/snapshot codec, tombstone GC compaction, and `CrdtTransport` DIP with deterministic `MemoryMeshTransport`. 100% pure safe Lin (`0 unsafe`, `0 FFI`, `Lin >= 0.22.0`).
 
-## Key Public API (`import crdt`)
-- `VERSION: String` (`"0.1.1"`)
-- `ItemId`, `ItemIdIndex`, `VectorClock` (`New`, `Increment`, `Merge`, `Eq`, `HappensBefore`, `Concurrent`)
-- `LwwRegister`, `LwwRegisterDelta`, `LwwMap`, `LwwMapEntry`, `LwwMapDelta` (`Set`, `Delete`, `ApplyDelta`, `Merge`, `CompactTombstones`, `CanonicalProjection`)
-- `OrSet`, `OrSetTagEntry`, `OrSetDelta` (Add-Wins semantics: `Add`, `Remove`, `ApplyDelta`, `Merge`, `CompactTombstones`, `CanonicalProjection`)
-- `TextDoc`, `TextOp`, `TextDelta`, `TextSnapshot` (RGA/YATA backed by `text-rope`: `New`, `FromSnapshot`, `Insert`, `Delete`, `ApplyDelta`, `ApplyOp`, `CreateSnapshot`, `CompactTombstones`)
-- Binary Codecs: `EncodeTextDelta`/`DecodeTextDelta`, `EncodeTextSnapshot`/`DecodeTextSnapshot`, `EncodeLwwMapDelta`/`DecodeLwwMapDelta`, `EncodeOrSetDelta`/`DecodeOrSetDelta`, `EncodeVectorClock`/`DecodeVectorClock`
-- Transport: `CrdtTransport` trait, `TransportMessage`, `MemoryMeshTransport` (`Partition`, `Heal`, `HealAll`, `DeliverShuffled`, `HealAndFlushAll`)
+- Repository: https://github.com/lin-community/crdt
+- License: Apache-2.0
+- Dependencies: `lin-community/text-rope >= 0.1.0`, `lin-community/bytes >= 0.3.0`
+- Docs: `README.md`, `README.zh-CN.md`, `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`
+
+## Installation (`lin.toml`)
+
+```toml
+[dependencies]
+"lin-community/crdt" = "0.1.4"
+```
+
+## Core Public APIs (`import crdt`)
+
+- **Clocks & Errors**: `ItemId`, `ItemIdIndex`, `ClockEntry`, `VectorClock` (`Increment`, `Merge`, `HappensBefore`, `Concurrent`), `CrdtError`, `CrdtErrorKind`.
+- **Collaborative Text**: `TextDoc` (`New`, `Insert`, `Delete`, `ApplyDelta`, `Text`, `ByteLen`, `LineCount`, `SliceBytes`, `Find`, `ContentHash64`, `CreateSnapshot`, `FromSnapshot`, `CompactTombstones`), `TextDelta`, `TextSnapshot`.
+- **State CRDTs**: `LwwRegister` (`LwwRegisterDelta`), `LwwMap` (`LwwMapEntry`, `LwwMapDelta`), `OrSet` (`OrSetTagEntry`, `OrSetDelta`).
+- **Binary Codec**: `EncodeTextDelta`, `DecodeTextDelta`, `EncodeTextSnapshot`, `DecodeTextSnapshot`, `EncodeLwwMapDelta`, `DecodeLwwMapDelta`, `EncodeOrSetDelta`, `DecodeOrSetDelta`, `EncodeVectorClock`, `DecodeVectorClock` (caps: `MAX_DECODE_ITEMS = 1048576`, `MAX_DECODE_STRING_BYTES = 4194304`).
+- **Transport DIP**: `pub trait CrdtTransport`, `TransportMessage`, `MemoryMeshTransport`.
+
+## Quick Start
+
+```lin
+import crdt
+
+var p1 = try crdt.TextDoc.New(1u64)
+var p2 = try crdt.TextDoc.New(2u64)
+let delta = try p1.Insert(0, "Hello 世界🚀")
+let wire = crdt.EncodeTextDelta(delta)
+try p2.ApplyDelta(try crdt.DecodeTextDelta(wire))
+```
+
+## Honest Limitations
+
+- Network transport is abstracted via `CrdtTransport`; `crdt` does not ship a TCP/WebSocket server or authentication layer.
+- Tombstone compaction requires callers to ensure all replicas have observed the causal frontier.
+- `v0.1.x` supports plain UTF-8 text, registers, maps, and OR-sets (rich-text marks and movable trees are planned for later versions).
