@@ -56,6 +56,11 @@ fun WriteU64(out: List[U8], v: U64) {
 		out.Push(v as U8)
 		return
 	}
+	if v < 0x4000u64 {
+		out.Push(((v & 0x7Fu64) | 0x80u64) as U8)
+		out.Push((v >> 7u64) as U8)
+		return
+	}
 	var x = v
 	for x >= 0x80u64 {
 		out.Push(((x & 0x7Fu64) | 0x80u64) as U8)
@@ -67,8 +72,14 @@ fun WriteU64(out: List[U8], v: U64) {
 @Inline
 fun WriteString(out: List[U8], s: String) {
 	let raw = s.Bytes()
-	WriteU64(out, raw.Len() as U64)
-	if raw.Len() > 0 {
+	let n = raw.Len()
+	if n == 1 {
+		out.Push(1u8)
+		out.Push(raw[0])
+		return
+	}
+	WriteU64(out, n as U64)
+	if n > 0 {
 		out.AppendSlice(raw)
 	}
 }
@@ -87,6 +98,12 @@ fun ReadU64Slice(data: Slice[U8], pos: I64) -> ReadU64Res ! CrdtError {
 	let b0 = data[pos]
 	if b0 < 0x80u8 {
 		return .Ok(ReadU64Res{ val: b0 as U64; next: pos + 1 })
+	}
+	if pos + 1 < n {
+		let b1 = data[pos + 1]
+		if b1 < 0x80u8 {
+			return .Ok(ReadU64Res{ val: ((b0 & 0x7Fu8) as U64) | ((b1 as U64) << 7u64); next: pos + 2 })
+		}
 	}
 	var val: U64 = (b0 & 0x7Fu8) as U64
 	var shift: U64 = 7u64
@@ -124,6 +141,16 @@ fun ReadStringSlice(data: Slice[U8], pos: I64) -> ReadStrRes ! CrdtError {
 	let start = lr.next
 	if n < 0 || start > data.Len() || data.Len() - start < n {
 		return .Err(CrdtError.New(.UnexpectedEof, "crdt codec: truncated string bytes"))
+	}
+	if n == 0 {
+		return .Ok(ReadStrRes{ val: ""; next: start })
+	}
+	if n == 1 {
+		let b0 = data[start]
+		if b0 < 0x80u8 {
+			return .Ok(ReadStrRes{ val: SingleAsciiString(b0); next: start + 1 })
+		}
+		return .Err(CrdtError.New(.InvalidUtf8, "crdt codec: decoded string is not valid UTF-8"))
 	}
 	let end = start + n
 	let sub = data[start..end]

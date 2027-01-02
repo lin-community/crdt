@@ -80,11 +80,13 @@ pub struct CrdtError {
 
 def CrdtError {
 	/// Constructs a new `CrdtError`.
+	@Cold
 	pub fun New(kind: CrdtErrorKind, message: String) -> CrdtError {
 		CrdtError{ kind: kind; message: message }
 	}
 
 	/// Formats this error as `"<Kind>: <message>"`.
+	@Cold
 	pub fun ToString(self) -> String {
 		self.kind.ToString() + ": " + self.message
 	}
